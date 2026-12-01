@@ -1,0 +1,121 @@
+# Plugin candidate
+#
+# 候选 CI：每次推送到默认分支时构建插件、跑测试、做离线复现检查，
+# 并把候选包发到 Draft Release，供投稿向导取用。
+#
+# 契约来源（2026-12-01 核对，见 README“投稿清单”）：
+# - 社区仓库 scripts/submission-candidate.mjs 及其测试夹具：
+#   工作流文件必须是 .github/workflows/candidate.yml，事件 push、head 为默认分支；
+#   构建 job 的显示名必须是 `Build candidate (<sha256(projectDir) 前 16 位>)`，
+#   本工程 projectDir 为 "."，即 Build candidate (cdb4ee2aea69cc6a)；
+#   Draft Release 的 tag 为 candidate-<pluginId>-<version>-<commit>，
+#   必须为 prerelease，恰好两个附件：pixivdownload-plugin-<id>-<version>.jar
+#   与 source-candidate.json（见下文结构）。
+# - 构建配置 id：maven-java25-v1（社区 scripts/build-profiles.mjs，
+#   SDK 2.0 / Java 25 工程）。
+#
+# 不确定的地方（官方模板未在本地核对，见 README）：
+# - 官方 SDK 模板的 candidate.yml 原文未拿到（模板在 SDK 发布 ZIP 里），
+#   本文件是按上面社区验证代码的契约手写的等效实现；离线复现检查的具体
+#   做法（两次构建比对字节）与 source-candidate.json 的字段均按测试夹具
+#   的结构写，投稿向导的 SDK 解析器若报字段不符，以官方模板为准改。
+# - source-candidate.json 里 artifactPath 取本工程真实产物路径
+#   target/pixivdownload-plugin-smart-tag-0.1.0.jar；测试夹具里是
+#   target/plugin.jar（模板工程把产物重命名为 plugin.jar），如向导要求
+#   artifactPath 必须为 target/plugin.jar，再按模板调整打包名。
+name: Plugin candidate
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+jobs:
+  build-candidate:
+    name: 'Build candidate (cdb4ee2aea69cc6a)'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Temurin JDK 25
+        uses: actions/setup-java@v4
+        with:
+          java-version: '25'
+          distribution: 'temurin'
+
+      - name: Build and test
+        run: ./mvnw -B -Djava.net.preferIPv4Stack=true clean verify
+
+      - name: Record first-build artifact hash
+        id: first-build
+        run: |
+          sha256sum target/pixivdownload-plugin-smart-tag-0.1.0.jar > first-build.sha256
+          cat first-build.sha256
+
+      # 离线复现检查：不联网再构建一次，包字节必须与第一次完全一致。
+      # pom 里已固定 outputTimestamp 与 MANIFEST 的 Built-By / Build-Jdk，
+      # 否则同一份源码在不同机器上打出的包字节会不同。
+      - name: Offline reproduction check
+        run: |
+          ./mvnw -B -o -Djava.net.preferIPv4Stack=true clean verify
+          sha256sum -c first-build.sha256
+
+      - name: Generate source-candidate.json
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os
+          artifact = 'target/pixivdownload-plugin-smart-tag-0.1.0.jar'
+          data = open(artifact, 'rb').read()
+          version = '0.1.0'
+          candidate = {
+              'schemaVersion': 1,
+              'repositoryId': str(os.environ['REPO_ID']),
+              'repository': os.environ['REPO'],
+              'sourceCommit': os.environ['SHA'],
+              'runId': str(os.environ['RUN_ID']),
+              'runAttempt': int(os.environ['RUN_ATTEMPT']),
+              'pluginId': 'smart-tag',
+              'version': version,
+              'buildProfile': {
+                  'id': 'maven-java25-v1',
+                  'projectDir': '.',
+                  'artifactPath': artifact,
+              },
+              'artifact': {
+                  'file': 'pixivdownload-plugin-smart-tag-0.1.0.jar',
+                  'size': len(data),
+                  'sha256': hashlib.sha256(data).hexdigest(),
+              },
+          }
+          with open('source-candidate.json', 'w', encoding='utf-8') as f:
+              json.dump(candidate, f)
+          print(json.dumps(candidate, indent=2))
+          PY
+        env:
+          REPO_ID: ${{ github.repository_id }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+
+      - name: Publish candidate Draft Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: candidate-smart-tag-0.1.0-${{ github.sha }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release delete-asset "$TAG" pixivdownload-plugin-smart-tag-0.1.0.jar --yes || true
+            gh release delete-asset "$TAG" source-candidate.json --yes || true
+          else
+            gh api "repos/${GITHUB_REPOSITORY}/releases" \
+              -f tag_name="$TAG" -f target_commitish="${GITHUB_SHA}" \
+              -f name="smart-tag 0.1.0 (${GITHUB_SHA})" \
+              -f body="Source candidate for ${GITHUB_SHA}. Community review is required." \
+              -F draft=true -F prerelease=true -f make_latest=false >/dev/null
+          # 注意：make_latest 在 Releases API 里是字符串枚举 ("true"/"false"/"legacy")，
+          # 不能用 -F（会把 false 转成 JSON 布尔值，报 HTTP 422），必须用 -f 发字符串。
+          fi
+          gh release upload "$TAG" target/pixivdownload-plugin-smart-tag-0.1.0.jar source-candidate.json --clobber

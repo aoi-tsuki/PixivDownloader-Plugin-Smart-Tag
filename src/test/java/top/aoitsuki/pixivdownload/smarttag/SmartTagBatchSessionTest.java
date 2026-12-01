@@ -1,0 +1,56 @@
+package top.aoitsuki.pixivdownload.smarttag;
+
+import org.junit.jupiter.api.Test;
+
+import java.util.List;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+/** 不联网的单测：批量会话的 bind / 指纹校验 / 配置变了就停。 */
+class SmartTagBatchSessionTest {
+
+    private static SmartTagService.SmartTagInput input() {
+        return new SmartTagService.SmartTagInput(1L, "月夜", "", List.of("猫"), "画师A");
+    }
+
+    @Test
+    void beginBatchBindsAndChatBoundUsesFingerprint() throws Exception {
+        var ai = new SmartTagTestFakes.FakeAi();
+        var service = new SmartTagService(ai);
+        var session = service.beginBatch();
+        assertEquals("fp-1", session.fingerprint());
+        assertFalse(session.isStale());
+        var result = session.tagOne(input());
+        assertEquals(List.of("月夜", "猫"), result.tags());
+        assertEquals("fp-1", ai.lastChatBoundFingerprint);
+        assertEquals(1, ai.chatBoundCalls);
+    }
+
+    @Test
+    void tagOneRefusesWhenFingerprintChanged() throws Exception {
+        var ai = new SmartTagTestFakes.FakeAi();
+        var service = new SmartTagService(ai);
+        var session = service.beginBatch();
+        ai.fingerprint = "fp-2";
+        assertTrue(session.isStale());
+        assertThrows(IllegalStateException.class, () -> session.tagOne(input()));
+        assertEquals(0, ai.chatBoundCalls);
+    }
+
+    @Test
+    void beginBatchFailsWhenAiNotConfigured() {
+        var ai = new SmartTagTestFakes.FakeAi();
+        ai.configured = false;
+        assertThrows(IllegalStateException.class, () -> new SmartTagService(ai).beginBatch());
+    }
+
+    @Test
+    void beginBatchFailsWhenBindUnsupported() {
+        var ai = new SmartTagTestFakes.FakeAi();
+        ai.bindSupported = false;
+        assertThrows(IllegalStateException.class, () -> new SmartTagService(ai).beginBatch());
+    }
+}

@@ -1,0 +1,97 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- 智能标签插件：SDK 2.0.0，provided 依赖，不打进 JAR。
+     注意：SDK 2.0.0 的 class 文件是 Java 25（版本 69），所以必须用 JDK 25 编译，
+     旧文档里写的 JDK 17+ 已不适用。
+     作者：aoi-tsuki，许可证 MIT。 -->
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+  <modelVersion>4.0.0</modelVersion>
+
+  <groupId>top.aoitsuki.pixivdownload</groupId>
+  <artifactId>pixivdownload-plugin-smart-tag</artifactId>
+  <version>0.1.0</version>
+  <packaging>jar</packaging>
+  <name>PixivDownloader Smart Tag Plugin</name>
+  <description>AI-assisted tagging for downloaded Pixiv artworks (text-only: title, description and Pixiv tags).</description>
+  <url>https://github.com/aoi-tsuki/PixivDownloader-Plugin-Smart-Tag</url>
+
+  <licenses>
+    <license>
+      <name>MIT License</name>
+      <url>https://opensource.org/licenses/MIT</url>
+      <distribution>repo</distribution>
+      <comments>SPDX-License-Identifier: MIT</comments>
+    </license>
+  </licenses>
+
+  <developers>
+    <developer>
+      <id>aoi-tsuki</id>
+      <name>aoi-tsuki</name>
+      <url>https://github.com/aoi-tsuki</url>
+    </developer>
+  </developers>
+
+  <scm>
+    <connection>scm:git:https://github.com/aoi-tsuki/PixivDownloader-Plugin-Smart-Tag.git</connection>
+    <developerConnection>scm:git:https://github.com/aoi-tsuki/PixivDownloader-Plugin-Smart-Tag.git</developerConnection>
+    <url>https://github.com/aoi-tsuki/PixivDownloader-Plugin-Smart-Tag</url>
+  </scm>
+
+  <properties>
+    <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+    <maven.compiler.source>25</maven.compiler.source>
+    <maven.compiler.target>25</maven.compiler.target>
+    <!-- 可复现构建：固定 jar 条目时间戳（相对时间以便与源码提交对应，
+         实际提交时按发布提交的日期更新）；MANIFEST 的 Built-By / Build-Jdk
+         由下面 maven-jar-plugin 的 manifestEntries 固定，避免因构建机器
+         用户名或 JDK 小版本不同导致包字节不同，社区隔离重建才能核对通过。 -->
+    <project.build.outputTimestamp>2026-12-01T00:00:00Z</project.build.outputTimestamp>
+    <!-- SDK 2.0.0 verified on Maven Central 2026-12-01:
+         group io.github.sywyar.pixivdownloader, artifact pixivdownload-sdk,
+         latest/release 2.0.0 (metadata lastUpdated 20261128105853).
+         这是 SDK 依赖坐标（上游发布方），不是本插件的作者信息。 -->
+    <sdk.version>2.0.0</sdk.version>
+  </properties>
+
+  <dependencies>
+    <dependency>
+      <groupId>io.github.sywyar.pixivdownloader</groupId>
+      <artifactId>pixivdownload-sdk</artifactId>
+      <version>${sdk.version}</version>
+      <scope>provided</scope>
+    </dependency>
+    <dependency>
+      <groupId>org.junit.jupiter</groupId>
+      <artifactId>junit-jupiter</artifactId>
+      <version>5.11.4</version>
+      <scope>test</scope>
+    </dependency>
+  </dependencies>
+
+  <build>
+    <plugins>
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-surefire-plugin</artifactId>
+        <version>3.2.5</version>
+      </plugin>
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-jar-plugin</artifactId>
+        <version>3.4.2</version>
+        <configuration>
+          <archive>
+            <manifestEntries>
+              <!-- 固定构建元数据：否则 Built-By 取构建机器用户名、Build-Jdk 取
+                   JDK 小版本，同一份源码在不同机器上打出的包字节会不同。 -->
+              <Built-By>aoi-tsuki</Built-By>
+              <Build-Jdk>25</Build-Jdk>
+            </manifestEntries>
+          </archive>
+        </configuration>
+      </plugin>
+    </plugins>
+  </build>
+</project>

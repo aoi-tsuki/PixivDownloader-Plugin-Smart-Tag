@@ -1,0 +1,328 @@
+package top.aoitsuki.pixivdownload.smarttag;
+
+import top.sywyar.pixivdownload.ai.AiChatClient;
+import top.sywyar.pixivdownload.ai.AiClientException;
+import top.sywyar.pixivdownload.ai.AiClientSettings;
+import top.sywyar.pixivdownload.ai.model.AiChatMessage;
+import top.sywyar.pixivdownload.ai.model.AiChatOptions;
+import top.sywyar.pixivdownload.ai.model.AiChatResult;
+import top.sywyar.pixivdownload.core.work.model.WorkMetadata;
+import top.sywyar.pixivdownload.core.work.model.WorkType;
+import top.sywyar.pixivdownload.core.work.service.WorkMetadataRepository;
+import top.sywyar.pixivdownload.plugin.api.storage.PluginDatabase;
+import top.sywyar.pixivdownload.plugin.api.storage.relational.DatabaseSession;
+import top.sywyar.pixivdownload.plugin.api.storage.relational.Expression;
+import top.sywyar.pixivdownload.plugin.api.storage.relational.Query;
+import top.sywyar.pixivdownload.plugin.api.storage.relational.StorageFeatures;
+
+import java.sql.SQLException;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Deque;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+
+/** 控制器 / 批量会话单测共用的内存假实现：不联网、不碰真实数据库。 */
+final class SmartTagTestFakes {
+
+    private SmartTagTestFakes() {
+    }
+
+    /** 只实现 Store 用到的方法的假会话；query 按测试预置的队列依次返回。 */
+    static final class FakeSession implements DatabaseSession {
+        final Deque<List<Map<String, Object>>> queryResults = new ArrayDeque<>();
+        final List<String> inserts = new ArrayList<>();
+        final List<String> deletes = new ArrayList<>();
+        int updateResult = 1;
+        long nextId = 100L;
+
+        @Override
+        public List<Map<String, Object>> query(Query query) {
+            return queryResults.isEmpty() ? List.of() : queryResults.removeFirst();
+        }
+
+        @Override
+        public int insert(String table, Map<String, Object> values, Conflict conflict) {
+            inserts.add(table);
+            return 1;
+        }
+
+        @Override
+        public long insertGenerated(String table, Map<String, Object> values, String keyColumn) {
+            inserts.add(table);
+            return ++nextId;
+        }
+
+        @Override
+        public int update(String table, Map<String, Expression> values, Expression where) {
+            return updateResult;
+        }
+
+        @Override
+        public int delete(String table, Expression where) {
+            deletes.add(table);
+            return 1;
+        }
+
+        @Override
+        public void initializeCleanup(StorageFeatures.Cleanup cleanup) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public StorageFeatures.TextIndexMode initializeTextIndex(StorageFeatures.TextIndex index) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public StorageFeatures.TextIndexMode refreshTextIndex(StorageFeatures.TextIndex index,
+                                                              Long version) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public List<Long> searchText(StorageFeatures.TextIndex index, String query) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public boolean rollbackOnly() {
+            return false;
+        }
+
+        @Override
+        public void close() {
+        }
+
+        @Override
+        public void scan(Query query, RowVisitor visitor) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public int insertFrom(String table, Query query, Conflict conflict) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public List<Map<String, Object>> updateReturning(String table,
+                                                         Map<String, Expression> values,
+                                                         Expression where,
+                                                         List<String> returning) {
+            throw new UnsupportedOperationException();
+        }
+    }
+
+    static final class FakeDatabase implements PluginDatabase {
+        final FakeSession session = new FakeSession();
+
+        @Override
+        public <T> T read(DatabaseSession.Work<T> work) throws SQLException {
+            return work.run(session);
+        }
+
+        @Override
+        public <T> T transaction(DatabaseSession.Work<T> work) throws SQLException {
+            return work.run(session);
+        }
+
+        @Override
+        public String databaseId() {
+            return "test";
+        }
+
+        @Override
+        public boolean available() {
+            return true;
+        }
+    }
+
+    /** 固定返回一段 JSON 的假 AI 客户端；可改指纹、可关配置、可让 bind() 为空。 */
+    static final class FakeAi implements AiChatClient {
+        String json = "{\"tags\": [\"月夜\", \"猫\"], \"summary\": \"月夜下的猫\", \"confidence\": 0.9}";
+        String fingerprint = "fp-1";
+        boolean configured = true;
+        boolean bindSupported = true;
+        String lastChatBoundFingerprint;
+        int chatBoundCalls;
+        int chatCalls;
+
+        @Override
+        public boolean isConfigured() {
+            return configured;
+        }
+
+        @Override
+        public Optional<AiChatClient> bind() {
+            return bindSupported ? Optional.of(new Bound()) : Optional.empty();
+        }
+
+        @Override
+        public Optional<String> configurationFingerprint() {
+            return fingerprint == null ? Optional.empty() : Optional.of(fingerprint);
+        }
+
+        @Override
+        public AiChatResult chat(String callType, List<AiChatMessage> messages,
+                                 AiChatOptions options) throws AiClientException {
+            chatCalls++;
+            return new AiChatResult(json, "stop", null, null, null);
+        }
+
+        @Override
+        public AiChatResult chatTest(String callType, AiClientSettings settings,
+                                     List<AiChatMessage> messages,
+                                     AiChatOptions options) throws AiClientException {
+            throw new UnsupportedOperationException("chatTest not used in tests");
+        }
+
+        /** bind() 返回的客户端：chatBound 记下收到的指纹，chat 走同一份 JSON。 */
+        final class Bound implements AiChatClient {
+            @Override
+            public boolean isConfigured() {
+                return configured;
+            }
+
+            @Override
+            public AiChatResult chatBound(String expectedFingerprint, String callType,
+                                          List<AiChatMessage> messages,
+                                          AiChatOptions options) throws AiClientException {
+                lastChatBoundFingerprint = expectedFingerprint;
+                chatBoundCalls++;
+                return new AiChatResult(json, "stop", null, null, null);
+            }
+
+            @Override
+            public AiChatResult chat(String callType, List<AiChatMessage> messages,
+                                     AiChatOptions options) throws AiClientException {
+                chatCalls++;
+                return new AiChatResult(json, "stop", null, null, null);
+            }
+
+            @Override
+            public AiChatResult chatTest(String callType, AiClientSettings settings,
+                                         List<AiChatMessage> messages,
+                                         AiChatOptions options) throws AiClientException {
+                throw new UnsupportedOperationException("chatTest not used in tests");
+            }
+        }
+    }
+
+    /** 用 id -> 元数据映射的假画廊元数据仓库。 */
+    static final class FakeMetadata implements WorkMetadataRepository {
+        final Map<Long, WorkMetadata> byId = new HashMap<>();
+
+        void put(long id, String title, String author) {
+            byId.put(id, new WorkMetadata(id, title, "", 0, false, 1L, author,
+                    null, null, null, List.of(), 0L, 1, "", "", false, null, null,
+                    null, 0L, true));
+        }
+
+        @Override
+        public Optional<WorkMetadata> find(WorkType workType, long id) {
+            return Optional.ofNullable(byId.get(id));
+        }
+
+        @Override
+        public List<WorkMetadata> findAll(WorkType workType, List<Long> ids) {
+            return ids.stream().map(byId::get).filter(m -> m != null).toList();
+        }
+    }
+
+    /** 可预置作品列表与作者列表的假画廊查询服务；记录收到的 WorkQuery。 */
+    static final class FakeWorks implements top.sywyar.pixivdownload.core.work.service.WorkQueryService {
+        List<top.sywyar.pixivdownload.core.work.model.WorkSummary> allWorks = List.of();
+        List<top.sywyar.pixivdownload.core.work.query.AuthorSummary> authors = List.of();
+        final List<top.sywyar.pixivdownload.core.work.query.WorkQuery> seenQueries = new ArrayList<>();
+        int searchCalls;
+        int searchAllCalls;
+
+        @Override
+        public top.sywyar.pixivdownload.core.work.model.PagedResult<top.sywyar.pixivdownload.core.work.model.WorkSummary> search(
+                top.sywyar.pixivdownload.core.work.query.WorkQuery query) {
+            searchCalls++;
+            seenQueries.add(query);
+            int from = Math.min(query.page() * query.size(), allWorks.size());
+            int to = Math.min(from + query.size(), allWorks.size());
+            int totalPages = allWorks.isEmpty() ? 0
+                    : (allWorks.size() + query.size() - 1) / query.size();
+            return new top.sywyar.pixivdownload.core.work.model.PagedResult<>(
+                    allWorks.subList(from, to), allWorks.size(),
+                    query.page(), query.size(), totalPages);
+        }
+
+        @Override
+        public List<top.sywyar.pixivdownload.core.work.model.WorkSummary> searchAll(
+                top.sywyar.pixivdownload.core.work.query.WorkQuery query) {
+            searchAllCalls++;
+            seenQueries.add(query);
+            return allWorks;
+        }
+
+        @Override
+        public boolean hasWork(top.sywyar.pixivdownload.core.work.model.WorkType type, long id) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public boolean hasActiveWork(top.sywyar.pixivdownload.core.work.model.WorkType type, long id) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public List<top.sywyar.pixivdownload.core.work.model.WorkSummary> relatedByTags(
+                top.sywyar.pixivdownload.core.work.model.WorkType type, long id, int limit) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public List<top.sywyar.pixivdownload.core.work.model.WorkSummary> byAuthor(
+                top.sywyar.pixivdownload.core.work.model.WorkType type, long id, long from, int limit) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public List<top.sywyar.pixivdownload.core.work.model.WorkSummary> bySeries(
+                top.sywyar.pixivdownload.core.work.model.WorkType type, long id, long from, int limit) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public java.util.Optional<top.sywyar.pixivdownload.core.work.query.SeriesNeighbors> seriesNeighbors(
+                top.sywyar.pixivdownload.core.work.model.WorkType type, long id) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public List<top.sywyar.pixivdownload.core.work.query.TagOption> tags(
+                top.sywyar.pixivdownload.core.work.query.TagQuery query) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public java.util.Optional<top.sywyar.pixivdownload.core.work.query.TagOption> tagByName(
+                top.sywyar.pixivdownload.core.work.model.WorkType type, String a, String b) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public List<top.sywyar.pixivdownload.core.work.query.AuthorSummary> authors(
+                top.sywyar.pixivdownload.core.work.query.AuthorQuery query) {
+            return authors;
+        }
+
+        @Override
+        public Map<Long, String> authorNames(java.util.Collection<Long> ids) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public Map<Long, Long> countBySeries(
+                top.sywyar.pixivdownload.core.work.model.WorkType type,
+                top.sywyar.pixivdownload.core.work.model.WorkRestriction restriction) {
+            throw new UnsupportedOperationException();
+        }
+    }
+}

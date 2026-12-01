@@ -1,0 +1,193 @@
+package top.aoitsuki.pixivdownload.smarttag;
+
+import org.junit.jupiter.api.Test;
+import top.sywyar.pixivdownload.plugin.api.storage.PluginDatabase;
+import top.sywyar.pixivdownload.plugin.api.storage.relational.DatabaseSession;
+import top.sywyar.pixivdownload.plugin.api.storage.relational.Expression;
+import top.sywyar.pixivdownload.plugin.api.storage.relational.Query;
+import top.sywyar.pixivdownload.plugin.api.storage.relational.StorageFeatures;
+
+import java.sql.SQLException;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Deque;
+import java.util.List;
+import java.util.Map;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+/**
+ * 不联网的单测：用内存假会话验证 SmartTagStore 的读写流程
+ *（标签去重、关系行写入、检查点先删后插），不验证宿主真实数据库的方言行为。
+ */
+class SmartTagStoreTest {
+
+    /** 只实现 Store 用到的方法的假会话；query 按测试预置的队列依次返回。 */
+    private static final class FakeSession implements DatabaseSession {
+        final Deque<List<Map<String, Object>>> queryResults = new ArrayDeque<>();
+        final List<String> inserts = new ArrayList<>();
+        long nextId = 100L;
+
+        @Override
+        public List<Map<String, Object>> query(Query query) {
+            return queryResults.isEmpty() ? List.of() : queryResults.removeFirst();
+        }
+
+        @Override
+        public int insert(String table, Map<String, Object> values, Conflict conflict) {
+            inserts.add(table);
+            return 1;
+        }
+
+        @Override
+        public long insertGenerated(String table, Map<String, Object> values, String keyColumn) {
+            inserts.add(table);
+            return ++nextId;
+        }
+
+        @Override
+        public int update(String table, Map<String, Expression> values, Expression where) {
+            return 1;
+        }
+
+        @Override
+        public int delete(String table, Expression where) {
+            return 1;
+        }
+
+        @Override
+        public void initializeCleanup(StorageFeatures.Cleanup cleanup) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public StorageFeatures.TextIndexMode initializeTextIndex(StorageFeatures.TextIndex index) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public StorageFeatures.TextIndexMode refreshTextIndex(StorageFeatures.TextIndex index,
+                                                              Long version) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public List<Long> searchText(StorageFeatures.TextIndex index, String query) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public boolean rollbackOnly() {
+            return false;
+        }
+
+        @Override
+        public void close() {
+        }
+
+        @Override
+        public void scan(Query query, RowVisitor visitor) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public int insertFrom(String table, Query query, Conflict conflict) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public List<Map<String, Object>> updateReturning(String table,
+                                                         Map<String, Expression> values,
+                                                         Expression where,
+                                                         List<String> returning) {
+            throw new UnsupportedOperationException();
+        }
+    }
+
+    private static final class FakeDatabase implements PluginDatabase {
+        final FakeSession session = new FakeSession();
+
+        @Override
+        public <T> T read(DatabaseSession.Work<T> work) throws SQLException {
+            return work.run(session);
+        }
+
+        @Override
+        public <T> T transaction(DatabaseSession.Work<T> work) throws SQLException {
+            return work.run(session);
+        }
+
+        @Override
+        public String databaseId() {
+            return "test";
+        }
+
+        @Override
+        public boolean available() {
+            return true;
+        }
+    }
+
+    @Test
+    void saveResultInsertsNewTagsAndLinks() throws SQLException {
+        var db = new FakeDatabase();
+        var store = new SmartTagStore(db);
+        // 两个标签都不在词表里：每次 ensureTag 查不到 -> insertGenerated。
+        var result = new SmartTagService.SmartTagResult(
+                List.of("月夜", "猫"), "月夜下的猫", 0.9);
+        store.saveResult(42L, result, SmartTagStore.SOURCE_AI, "fp-1");
+        assertEquals(List.of("smart_tags", "artwork_smart_tags",
+                "smart_tags", "artwork_smart_tags"), db.session.inserts);
+    }
+
+    @Test
+    void saveResultSkipsBlankTags() throws SQLException {
+        var db = new FakeDatabase();
+        var store = new SmartTagStore(db);
+        var result = new SmartTagService.SmartTagResult(List.of("  ", "猫"), "", 0.5);
+        store.saveResult(7L, result, SmartTagStore.SOURCE_AI, null);
+        assertEquals(List.of("smart_tags", "artwork_smart_tags"), db.session.inserts);
+    }
+
+    @Test
+    void listTagsMapsRows() throws SQLException {
+        var db = new FakeDatabase();
+        db.session.queryResults.add(List.of(
+                Map.of("id", 1L, "normalized_name", "猫", "display_name", "猫",
+                        "created_at", 10L)));
+        var store = new SmartTagStore(db);
+        var tags = store.listTags();
+        assertEquals(1, tags.size());
+        assertEquals("猫", tags.get(0).normalizedName());
+        assertEquals(10L, tags.get(0).createdAt());
+    }
+
+    @Test
+    void loadJobReturnsNullWhenAbsent() throws SQLException {
+        var db = new FakeDatabase();
+        var store = new SmartTagStore(db);
+        assertNull(store.loadJob("job-1"));
+    }
+
+    @Test
+    void loadJobMapsRow() throws SQLException {
+        var db = new FakeDatabase();
+        db.session.queryResults.add(List.of(Map.of(
+                "job_id", "job-1", "cursor_artwork_id", 99L, "fingerprint", "fp-1",
+                "status", "running", "error", "", "updated_at", 20L)));
+        var store = new SmartTagStore(db);
+        var job = store.loadJob("job-1");
+        assertEquals(99L, job.cursorArtworkId());
+        assertEquals("running", job.status());
+        assertTrue(store.listTags().isEmpty());
+    }
+
+    @Test
+    void normalizeLowercasesAndStrips() {
+        assertEquals("cat", SmartTagStore.normalize("  Cat "));
+        assertEquals("猫", SmartTagStore.normalize("猫"));
+        assertEquals("", SmartTagStore.normalize("   "));
+    }
+}

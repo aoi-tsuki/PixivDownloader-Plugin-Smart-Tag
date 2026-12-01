@@ -1,0 +1,154 @@
+package top.aoitsuki.pixivdownload.smarttag;
+
+import org.junit.jupiter.api.Test;
+import org.springframework.http.HttpStatus;
+import org.springframework.web.server.ResponseStatusException;
+
+import java.sql.SQLException;
+import java.util.List;
+import java.util.Map;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+/**
+ * 不联网的单测：直接调控制器方法（不走 Spring MVC），验证端点逻辑——
+ * 查标签、单件打标签、409 冲突、改名 404、批量任务受理与检查点查询。
+ */
+class SmartTagControllerTest {
+
+    private static SmartTagController controller(SmartTagTestFakes.FakeDatabase db,
+                                               SmartTagTestFakes.FakeAi ai,
+                                               SmartTagTestFakes.FakeMetadata meta) {
+        return new SmartTagController(new SmartTagService(ai), new SmartTagStore(db), meta);
+    }
+
+    @Test
+    void tagsForArtworkMapsRows() throws SQLException {
+        var db = new SmartTagTestFakes.FakeDatabase();
+        db.session.queryResults.add(List.of(Map.of(
+                "tag_id", 5L, "source", "ai", "confidence", 0.9, "fingerprint", "fp-1")));
+        db.session.queryResults.add(List.of(Map.of("display_name", "月夜")));
+        var c = controller(db, new SmartTagTestFakes.FakeAi(),
+                new SmartTagTestFakes.FakeMetadata());
+        var tags = c.tagsForArtwork(42L);
+        assertEquals(1, tags.size());
+        assertEquals("月夜", tags.get(0).displayName());
+        assertEquals("ai", tags.get(0).source());
+    }
+
+    @Test
+    void tagOneSavesResultFromGalleryMetadata() throws Exception {
+        var db = new SmartTagTestFakes.FakeDatabase();
+        var ai = new SmartTagTestFakes.FakeAi();
+        var meta = new SmartTagTestFakes.FakeMetadata();
+        meta.put(42L, "月夜", "画师A");
+        // 1) overwrite 检查：无已有标签；2-3) 保存时两个标签都不在词表里；
+        // 4-5) 保存后回查：1 行关系 + 显示名。
+        db.session.queryResults.add(List.of());
+        db.session.queryResults.add(List.of());
+        db.session.queryResults.add(List.of());
+        var relation = new java.util.HashMap<String, Object>();
+        relation.put("tag_id", 101L);
+        relation.put("source", "ai");
+        relation.put("confidence", 0.9);
+        relation.put("fingerprint", null);
+        db.session.queryResults.add(List.of(relation));
+        db.session.queryResults.add(List.of(Map.of("display_name", "月夜")));
+        var c = controller(db, ai, meta);
+        var out = c.tagOne(42L, new SmartTagController.TagOneRequest(false));
+        assertEquals("月夜下的猫", out.summary());
+        assertEquals(0.9, out.confidence());
+        assertTrue(db.session.inserts.contains("artwork_smart_tags"));
+        assertTrue(db.session.inserts.contains("smart_tags"));
+    }
+
+    @Test
+    void tagOneConflictsWhenAlreadyTagged() {
+        var db = new SmartTagTestFakes.FakeDatabase();
+        var relation = new java.util.HashMap<String, Object>();
+        relation.put("tag_id", 5L);
+        relation.put("source", "ai");
+        relation.put("confidence", 0.9);
+        relation.put("fingerprint", null);
+        db.session.queryResults.add(List.of(relation));
+        db.session.queryResults.add(List.of(Map.of("display_name", "月夜")));
+        var meta = new SmartTagTestFakes.FakeMetadata();
+        meta.put(42L, "月夜", "画师A");
+        var c = controller(db, new SmartTagTestFakes.FakeAi(), meta);
+        var err = assertThrows(ResponseStatusException.class,
+                () -> c.tagOne(42L, new SmartTagController.TagOneRequest(false)));
+        assertEquals(HttpStatus.CONFLICT, err.getStatusCode());
+    }
+
+    @Test
+    void tagOneReturns404ForUnknownArtwork() {
+        var db = new SmartTagTestFakes.FakeDatabase();
+        var c = controller(db, new SmartTagTestFakes.FakeAi(),
+                new SmartTagTestFakes.FakeMetadata());
+        var err = assertThrows(ResponseStatusException.class,
+                () -> c.tagOne(99L, new SmartTagController.TagOneRequest(false)));
+        assertEquals(HttpStatus.NOT_FOUND, err.getStatusCode());
+    }
+
+    @Test
+    void renameTagReturns404WhenNoRowUpdated() {
+        var db = new SmartTagTestFakes.FakeDatabase();
+        db.session.updateResult = 0;
+        var c = controller(db, new SmartTagTestFakes.FakeAi(),
+                new SmartTagTestFakes.FakeMetadata());
+        var err = assertThrows(ResponseStatusException.class,
+                () -> c.renameTag(7L, new SmartTagController.RenameTagRequest("新名")));
+        assertEquals(HttpStatus.NOT_FOUND, err.getStatusCode());
+    }
+
+    @Test
+    void startJobRunsInBackgroundAndCheckpointIsReadable() throws Exception {
+        var db = new SmartTagTestFakes.FakeDatabase();
+        var ai = new SmartTagTestFakes.FakeAi();
+        var meta = new SmartTagTestFakes.FakeMetadata();
+        meta.put(42L, "月夜", "画师A");
+        // 任务内每次 tagsForArtwork 查空（未打过标签），共 1 件作品。
+        db.session.queryResults.add(List.of());
+        var c = controller(db, ai, meta);
+        var accepted = c.startJob(new SmartTagController.StartJobRequest(List.of(42L), false));
+        assertEquals("running", accepted.status());
+        assertTrue(accepted.jobId() != null && !accepted.jobId().isBlank());
+        // 先等后台任务真正跑完（最后一步会写 smart_tag_jobs 检查点），最多 5 秒。
+        boolean done = false;
+        for (int i = 0; i < 50 && !done; i++) {
+            done = db.session.inserts.contains("smart_tag_jobs");
+            if (!done) {
+                Thread.sleep(100);
+            }
+        }
+        assertTrue(done, "background job should have written its checkpoint");
+        assertTrue(db.session.inserts.contains("artwork_smart_tags"));
+        db.session.queryResults.add(List.of(Map.of(
+                "job_id", accepted.jobId(), "cursor_artwork_id", 42L, "fingerprint", "fp-1",
+                "status", "done", "error", "", "updated_at", 30L)));
+        var job = c.jobStatus(accepted.jobId());
+        assertEquals("done", job.status());
+        assertEquals(42L, job.cursorArtworkId());
+    }
+
+    @Test
+    void jobStatusReturns404WhenAbsent() {
+        var db = new SmartTagTestFakes.FakeDatabase();
+        var c = controller(db, new SmartTagTestFakes.FakeAi(),
+                new SmartTagTestFakes.FakeMetadata());
+        var err = assertThrows(ResponseStatusException.class, () -> c.jobStatus("no-such-job"));
+        assertEquals(HttpStatus.NOT_FOUND, err.getStatusCode());
+    }
+
+    @Test
+    void startJobRejectsEmptyRequest() {
+        var db = new SmartTagTestFakes.FakeDatabase();
+        var c = controller(db, new SmartTagTestFakes.FakeAi(),
+                new SmartTagTestFakes.FakeMetadata());
+        var err = assertThrows(ResponseStatusException.class,
+                () -> c.startJob(new SmartTagController.StartJobRequest(List.of(), false)));
+        assertEquals(HttpStatus.BAD_REQUEST, err.getStatusCode());
+    }
+}

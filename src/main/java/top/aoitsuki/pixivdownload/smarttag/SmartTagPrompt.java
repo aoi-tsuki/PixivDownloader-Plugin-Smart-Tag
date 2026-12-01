@@ -1,0 +1,33 @@
+package top.aoitsuki.pixivdownload.smarttag;
+
+/** 打标签用的提示词（文本 only）。 */
+public final class SmartTagPrompt {
+
+    private SmartTagPrompt() {
+    }
+
+    public static final String SYSTEM = """
+            你是 Pixiv 作品的标签助手。只根据给出的标题、简介、Pixiv 原生标签和作者来判断，
+            不要编造画面里没有的信息，不要输出色情或违规内容。
+            只返回一个 JSON 对象：{"tags": ["标签1", "标签2"], "summary": "一句话简介", "confidence": 0.0-1.0}。
+            标签 3-8 个，中文为主，保留人名 / 专有名词原文；不要重复 Pixiv 原生标签的原样照抄，
+            要补的是“主题、氛围、画风、用途”这类原生标签没覆盖的维度。
+            """;
+
+    public static String forWork(SmartTagService.SmartTagInput input) {
+        return """
+                标题：%s
+                简介：%s
+                Pixiv 原生标签：%s
+                作者：%s
+                """.formatted(
+                nullToEmpty(input.title()),
+                nullToEmpty(input.description()),
+                String.join("、", input.pixivTags()),
+                nullToEmpty(input.authorName()));
+    }
+
+    private static String nullToEmpty(String s) {
+        return s == null ? "" : s;
+    }
+}

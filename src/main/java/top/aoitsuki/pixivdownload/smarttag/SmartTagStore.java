@@ -1,0 +1,298 @@
+package top.aoitsuki.pixivdownload.smarttag;
+
+import top.sywyar.pixivdownload.plugin.api.schema.ColumnSpec;
+import top.sywyar.pixivdownload.plugin.api.schema.IndexOrigin;
+import top.sywyar.pixivdownload.plugin.api.schema.IndexSpec;
+import top.sywyar.pixivdownload.plugin.api.schema.SchemaContribution;
+import top.sywyar.pixivdownload.plugin.api.schema.TableSpec;
+import top.sywyar.pixivdownload.plugin.api.storage.PluginDatabase;
+import top.sywyar.pixivdownload.plugin.api.storage.relational.DatabaseSession;
+import top.sywyar.pixivdownload.plugin.api.storage.relational.Expression;
+import top.sywyar.pixivdownload.plugin.api.storage.relational.Query;
+
+import java.sql.SQLException;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+
+/**
+ * 智能标签的私有库读写。
+ *
+ * <p>只用 SDK 2.0 的中性存储 API（{@link PluginDatabase} /
+ * {@link DatabaseSession} / {@link Expression} / {@link Query}），不写 SQL
+ * 方言、不碰核心的 {@code artworks} 表、不改写 Pixiv 原生标签。
+ * 三张表的声明见 {@link #schema()}，由宿主 schema registry 建表 / 校验。
+ *
+ * <ul>
+ *   <li>{@code smart_tags}：标签词表（id、归一化名称、显示名、创建时间）。</li>
+ *   <li>{@code artwork_smart_tags}：作品与标签关系（artwork_id、tag_id、来源 ai/manual、
+ *       置信度、模型配置指纹、一句话简介、创建时间）。配置指纹变了，旧标签标为“待复核”，不静默覆盖。</li>
+ *   <li>{@code smart_tag_jobs}：批量任务检查点（job_id、已处理游标、配置指纹、状态、失败原因）。</li>
+ * </ul>
+ *
+ * <p>注意：本类只负责“存 / 取标签与检查点”。AI 调用在 {@link SmartTagService}，
+ * 路由 / 页面控制器由宿主 Spring 子上下文装配（见 README 未完成事项）。
+ */
+public final class SmartTagStore {
+
+    /** 标签词表。 */
+    public static final String TAGS_TABLE = "smart_tags";
+    /** 作品—标签关系表。 */
+    public static final String ARTWORK_TAGS_TABLE = "artwork_smart_tags";
+    /** 批量任务检查点表。 */
+    public static final String JOBS_TABLE = "smart_tag_jobs";
+
+    /** AI 打的标签来源。 */
+    public static final String SOURCE_AI = "ai";
+    /** 人工改 / 人工打的标签来源。 */
+    public static final String SOURCE_MANUAL = "manual";
+
+    private final PluginDatabase db;
+
+    public SmartTagStore(PluginDatabase db) {
+        this.db = Objects.requireNonNull(db, "db");
+    }
+
+    /** 三张私有表的纯数据声明，宿主负责建表与冲突检查。 */
+    public static SchemaContribution schema() {
+        var tags = new TableSpec(TAGS_TABLE, List.of(
+                new ColumnSpec("id", "INTEGER", true, null, 1, true),
+                new ColumnSpec("normalized_name", "TEXT", true, null, 0),
+                new ColumnSpec("display_name", "TEXT", true, null, 0),
+                new ColumnSpec("created_at", "BIGINT", true, null, 0)),
+                List.of(new IndexSpec(null, IndexOrigin.UNIQUE_CONSTRAINT, true,
+                        List.of("normalized_name"))));
+        var artworkTags = new TableSpec(ARTWORK_TAGS_TABLE, List.of(
+                new ColumnSpec("artwork_id", "BIGINT", true, null, 1),
+                new ColumnSpec("tag_id", "BIGINT", true, null, 2),
+                new ColumnSpec("source", "TEXT", true, null, 0),
+                new ColumnSpec("confidence", "REAL", true, null, 0),
+                new ColumnSpec("fingerprint", "TEXT", false, null, 0),
+                new ColumnSpec("summary", "TEXT", false, null, 0),
+                new ColumnSpec("created_at", "BIGINT", true, null, 0)),
+                List.of(new IndexSpec("idx_artwork_smart_tags_tag", IndexOrigin.CREATE_INDEX,
+                        false, List.of("tag_id"))));
+        var jobs = new TableSpec(JOBS_TABLE, List.of(
+                new ColumnSpec("job_id", "TEXT", true, null, 1),
+                new ColumnSpec("cursor_artwork_id", "BIGINT", true, null, 0),
+                new ColumnSpec("fingerprint", "TEXT", false, null, 0),
+                new ColumnSpec("status", "TEXT", true, null, 0),
+                new ColumnSpec("error", "TEXT", false, null, 0),
+                new ColumnSpec("updated_at", "BIGINT", true, null, 0)),
+                List.of());
+        return new SchemaContribution(List.of(tags, artworkTags, jobs), List.of(), List.of());
+    }
+
+    /** 标签词表的一行。 */
+    public record SmartTag(long id, String normalizedName, String displayName, long createdAt) {
+    }
+
+    /** 一件作品上的一个 AI / 人工标签。 */
+    public record ArtworkTag(long tagId, String displayName, String source,
+                             double confidence, String fingerprint) {
+    }
+
+    /** 批量任务检查点。 */
+    public record SmartTagJob(String jobId, long cursorArtworkId, String fingerprint,
+                              String status, String error, long updatedAt) {
+    }
+
+    /** 标签归一化：去空白、按小写去重（中文不受影响），与解析侧保持一致。 */
+    public static String normalize(String tag) {
+        if (tag == null) {
+            return "";
+        }
+        return tag.strip().toLowerCase(java.util.Locale.ROOT);
+    }
+
+    /** 列出全部标签词，按归一化名称排序。 */
+    public List<SmartTag> listTags() throws SQLException {
+        var rows = db.read(session -> session.query(new Query(TAGS_TABLE,
+                Map.of("id", col("id", TAGS_TABLE),
+                        "normalized_name", col("normalized_name", TAGS_TABLE),
+                        "display_name", col("display_name", TAGS_TABLE),
+                        "created_at", col("created_at", TAGS_TABLE)),
+                null, List.of(), List.of(orderBy("normalized_name", TAGS_TABLE)), 1000, 0)));
+        var out = new ArrayList<SmartTag>();
+        for (var row : rows) {
+            out.add(new SmartTag(longValue(row, "id"), stringValue(row, "normalized_name"),
+                    stringValue(row, "display_name"), longValue(row, "created_at")));
+        }
+        return List.copyOf(out);
+    }
+
+    /** 一件作品上的全部标签（先查关系行，再逐个取显示名；v1 接受 N+1，量小）。 */
+    public List<ArtworkTag> tagsForArtwork(long artworkId) throws SQLException {
+        var rows = db.read(session -> session.query(new Query(ARTWORK_TAGS_TABLE,
+                Map.of("tag_id", col("tag_id", ARTWORK_TAGS_TABLE),
+                        "source", col("source", ARTWORK_TAGS_TABLE),
+                        "confidence", col("confidence", ARTWORK_TAGS_TABLE),
+                        "fingerprint", col("fingerprint", ARTWORK_TAGS_TABLE)),
+                eq("artwork_id", ARTWORK_TAGS_TABLE, artworkId),
+                List.of(), List.of(orderBy("created_at", ARTWORK_TAGS_TABLE)), 1000, 0)));
+        var out = new ArrayList<ArtworkTag>();
+        for (var row : rows) {
+            long tagId = longValue(row, "tag_id");
+            out.add(new ArtworkTag(tagId, displayNameOf(tagId),
+                    stringValue(row, "source"), doubleValue(row, "confidence"),
+                    stringValue(row, "fingerprint")));
+        }
+        return List.copyOf(out);
+    }
+
+    /**
+     * 打上某一个标签的全部作品 id（按关系行创建时间顺序，去重）。
+     * 智能收藏夹用它做标签组合的集合运算，不读核心库。
+     */
+    public List<Long> artworkIdsForTag(long tagId) throws SQLException {
+        var rows = db.read(session -> session.query(new Query(ARTWORK_TAGS_TABLE,
+                Map.of("artwork_id", col("artwork_id", ARTWORK_TAGS_TABLE)),
+                eq("tag_id", ARTWORK_TAGS_TABLE, tagId),
+                List.of(), List.of(orderBy("created_at", ARTWORK_TAGS_TABLE)), 10000, 0)));
+        var seen = new java.util.LinkedHashSet<Long>();
+        for (var row : rows) {
+            seen.add(longValue(row, "artwork_id"));
+        }
+        return List.copyOf(seen);
+    }
+
+    /**
+     * 保存一次 AI 打标签的结果：标签不存在就进词表，关系行按 (artwork_id, tag_id)
+     * 去重写入。{@code source} 一般取 {@link #SOURCE_AI}。
+     */
+    public void saveResult(long artworkId, SmartTagService.SmartTagResult result,
+                           String source, String fingerprint) throws SQLException {
+        Objects.requireNonNull(result, "result");
+        long now = System.currentTimeMillis();
+        db.transaction(session -> {
+            for (var tag : result.tags()) {
+                var normalized = normalize(tag);
+                if (normalized.isEmpty()) {
+                    continue;
+                }
+                long tagId = ensureTag(session, normalized, tag.strip());
+                var values = new LinkedHashMap<String, Object>();
+                values.put("artwork_id", artworkId);
+                values.put("tag_id", tagId);
+                values.put("source", source);
+                values.put("confidence", result.confidence());
+                values.put("fingerprint", fingerprint);
+                values.put("summary", result.summary());
+                values.put("created_at", now);
+                session.insert(ARTWORK_TAGS_TABLE, values,
+                        DatabaseSession.Conflict.ignore("artwork_id", "tag_id"));
+            }
+            return null;
+        });
+    }
+
+    /** 改一个标签的显示名（不改归一化名称，不断开已有关系）。 */
+    public int renameTag(long tagId, String displayName) throws SQLException {
+        Objects.requireNonNull(displayName, "displayName");
+        return db.transaction(session -> session.update(TAGS_TABLE,
+                Map.of("display_name", Expression.value(displayName)),
+                eq("id", TAGS_TABLE, tagId)));
+    }
+
+    /** 删一个标签：先删全部关系行，再删词表行。 */
+    public void deleteTag(long tagId) throws SQLException {
+        db.transaction(session -> {
+            session.delete(ARTWORK_TAGS_TABLE, eq("tag_id", ARTWORK_TAGS_TABLE, tagId));
+            session.delete(TAGS_TABLE, eq("id", TAGS_TABLE, tagId));
+            return null;
+        });
+    }
+
+    /** 清掉一件作品上的全部 AI / 人工标签关系（词表保留）。 */
+    public int deleteArtworkTags(long artworkId) throws SQLException {
+        return db.transaction(session -> session.delete(ARTWORK_TAGS_TABLE,
+                eq("artwork_id", ARTWORK_TAGS_TABLE, artworkId)));
+    }
+
+    /** 写批量任务检查点：同一 job_id 先删后插，保证断点续跑只认最后一次。 */
+    public void saveJobCheckpoint(SmartTagJob job) throws SQLException {
+        Objects.requireNonNull(job, "job");
+        db.transaction(session -> {
+            session.delete(JOBS_TABLE, eq("job_id", JOBS_TABLE, job.jobId()));
+            var values = new LinkedHashMap<String, Object>();
+            values.put("job_id", job.jobId());
+            values.put("cursor_artwork_id", job.cursorArtworkId());
+            values.put("fingerprint", job.fingerprint());
+            values.put("status", job.status());
+            values.put("error", job.error());
+            values.put("updated_at", job.updatedAt());
+            session.insert(JOBS_TABLE, values, DatabaseSession.Conflict.error());
+            return null;
+        });
+    }
+
+    /** 读批量任务检查点，没有返回 null（调用方当作新任务）。 */
+    public SmartTagJob loadJob(String jobId) throws SQLException {
+        var rows = db.read(session -> session.query(new Query(JOBS_TABLE,
+                Map.of("job_id", col("job_id", JOBS_TABLE),
+                        "cursor_artwork_id", col("cursor_artwork_id", JOBS_TABLE),
+                        "fingerprint", col("fingerprint", JOBS_TABLE),
+                        "status", col("status", JOBS_TABLE),
+                        "error", col("error", JOBS_TABLE),
+                        "updated_at", col("updated_at", JOBS_TABLE)),
+                eq("job_id", JOBS_TABLE, jobId),
+                List.of(), List.of(), 1, 0)));
+        if (rows.isEmpty()) {
+            return null;
+        }
+        var row = rows.get(0);
+        return new SmartTagJob(stringValue(row, "job_id"), longValue(row, "cursor_artwork_id"),
+                stringValue(row, "fingerprint"), stringValue(row, "status"),
+                stringValue(row, "error"), longValue(row, "updated_at"));
+    }
+
+    private long ensureTag(DatabaseSession session, String normalized, String display)
+            throws SQLException {
+        var rows = session.query(new Query(TAGS_TABLE,
+                Map.of("id", col("id", TAGS_TABLE)),
+                eq("normalized_name", TAGS_TABLE, normalized),
+                List.of(), List.of(), 1, 0));
+        if (!rows.isEmpty()) {
+            return longValue(rows.get(0), "id");
+        }
+        return session.insertGenerated(TAGS_TABLE,
+                Map.of("normalized_name", normalized, "display_name", display,
+                        "created_at", System.currentTimeMillis()), "id");
+    }
+
+    private String displayNameOf(long tagId) throws SQLException {
+        var rows = db.read(session -> session.query(new Query(TAGS_TABLE,
+                Map.of("display_name", col("display_name", TAGS_TABLE)),
+                eq("id", TAGS_TABLE, tagId), List.of(), List.of(), 1, 0)));
+        return rows.isEmpty() ? "" : stringValue(rows.get(0), "display_name");
+    }
+
+    private static Expression col(String name, String table) {
+        return Expression.column(name, table);
+    }
+
+    private static Expression eq(String name, String table, Object value) {
+        return Expression.call(Expression.Operator.EQUAL, col(name, table), Expression.value(value));
+    }
+
+    private static Query.Order orderBy(String name, String table) {
+        return new Query.Order(col(name, table), false, false);
+    }
+
+    private static long longValue(Map<String, Object> row, String key) {
+        var value = row.get(key);
+        return value instanceof Number number ? number.longValue() : 0L;
+    }
+
+    private static double doubleValue(Map<String, Object> row, String key) {
+        var value = row.get(key);
+        return value instanceof Number number ? number.doubleValue() : 0.0;
+    }
+
+    private static String stringValue(Map<String, Object> row, String key) {
+        var value = row.get(key);
+        return value == null ? null : String.valueOf(value);
+    }
+}
