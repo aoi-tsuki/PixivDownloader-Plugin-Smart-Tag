@@ -104,9 +104,9 @@
 
 1. **配置类的声明**：`SmartTagPluginConfiguration` 按 `PixivFeaturePlugin`
    文档里“每插件一个的 `XxxPluginConfiguration` 以 `@Bean` 形式提供”的约定写，
-   与 `SmartTagPlugin` 同包同名前缀。外置插件在“包描述符”里声明本类的具体键名
-   未在 SDK jar 里给出——须对照宿主 / 抖音插件的包描述符核对，否则宿主可能
-   根本不加载本配置类，控制器与收藏夹都不会出现。
+   与 `SmartTagPlugin` 同包同名前缀。包描述符里用 `pixiv.configuration-classes`
+   声明本类——键名已对照官方 Douyin 插件的描述符与宿主包校验源码
+   （`PluginPackageReader`）核对，投稿向导的包检查（`inspect`）已通过。
 2. **控制器的发现**：两个控制器带 `@PluginManagedBean`（`@Target(TYPE)`、
    `@Retention(RUNTIME)`，已核对）+ Spring MVC 注解，由配置类以 `@Bean` 提供。
    宿主是否把子上下文里的 `@RestController` 接到自己的 dispatcher 上、以及

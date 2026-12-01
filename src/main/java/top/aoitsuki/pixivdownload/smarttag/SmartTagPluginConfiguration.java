@@ -16,8 +16,8 @@ import top.sywyar.pixivdownload.plugin.api.storage.PluginDatabase;
  * <p>依据 {@link top.sywyar.pixivdownload.plugin.api.plugin.PixivFeaturePlugin}
  * 的文档：业务 Bean 的配置类由装配方显式提供，不通过插件主接口返回；插件主类本身
  * 不得携带 Spring 注解。本类按约定的 {@code XxxPluginConfiguration} 命名
- * （与 {@link SmartTagPlugin} 同包同名前缀），由宿主在包描述符里声明或按名发现——
- * 描述符里声明本类的具体键名未在 SDK jar 里给出，须在宿主运行时核对，见 README。
+ * （与 {@link SmartTagPlugin} 同包同名前缀），在包描述符里用
+ * {@code pixiv.configuration-classes} 声明（键名已对照官方 Douyin 插件描述符核对）。
  *
  * <p>注入来源（全部由宿主在子上下文里提供，本插件不自己创建）：
  * <ul>
