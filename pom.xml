@@ -10,7 +10,7 @@
 
   <groupId>top.aoitsuki.pixivdownload</groupId>
   <artifactId>pixivdownload-plugin-smart-tag</artifactId>
-  <version>0.2.0</version>
+  <version>0.1.0</version>
   <packaging>jar</packaging>
   <name>PixivDownloader Smart Tag Plugin</name>
   <description>AI-assisted tagging for downloaded Pixiv artworks (image + text via the multimodal inference contract, text-only fallback).</description>

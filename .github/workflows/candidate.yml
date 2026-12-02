@@ -20,7 +20,7 @@
 #   做法（两次构建比对字节）与 source-candidate.json 的字段均按测试夹具
 #   的结构写，投稿向导的 SDK 解析器若报字段不符，以官方模板为准改。
 # - source-candidate.json 里 artifactPath 取本工程真实产物路径
-#   target/pixivdownload-plugin-smart-tag-0.2.0.jar；测试夹具里是
+#   target/pixivdownload-plugin-smart-tag-0.1.0.jar；测试夹具里是
 #   target/plugin.jar（模板工程把产物重命名为 plugin.jar），如向导要求
 #   artifactPath 必须为 target/plugin.jar，再按模板调整打包名。
 name: Plugin candidate
@@ -52,7 +52,7 @@ jobs:
       - name: Record first-build artifact hash
         id: first-build
         run: |
-          sha256sum target/pixivdownload-plugin-smart-tag-0.2.0.jar > first-build.sha256
+          sha256sum target/pixivdownload-plugin-smart-tag-0.1.0.jar > first-build.sha256
           cat first-build.sha256
 
       # 离线复现检查：不联网再构建一次，包字节必须与第一次完全一致。
@@ -67,9 +67,9 @@ jobs:
         run: |
           python3 - <<'PY'
           import hashlib, json, os
-          artifact = 'target/pixivdownload-plugin-smart-tag-0.2.0.jar'
+          artifact = 'target/pixivdownload-plugin-smart-tag-0.1.0.jar'
           data = open(artifact, 'rb').read()
-          version = '0.2.0'
+          version = '0.1.0'
           candidate = {
               'schemaVersion': 1,
               'repositoryId': str(os.environ['REPO_ID']),
@@ -85,7 +85,7 @@ jobs:
                   'artifactPath': artifact,
               },
               'artifact': {
-                  'file': 'pixivdownload-plugin-smart-tag-0.2.0.jar',
+                  'file': 'pixivdownload-plugin-smart-tag-0.1.0.jar',
                   'size': len(data),
                   'sha256': hashlib.sha256(data).hexdigest(),
               },
@@ -104,18 +104,18 @@ jobs:
       - name: Publish candidate Draft Release
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: candidate-smart-tag-0.2.0-${{ github.sha }}
+          TAG: candidate-smart-tag-0.1.0-${{ github.sha }}
         run: |
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release delete-asset "$TAG" pixivdownload-plugin-smart-tag-0.2.0.jar --yes || true
+            gh release delete-asset "$TAG" pixivdownload-plugin-smart-tag-0.1.0.jar --yes || true
             gh release delete-asset "$TAG" source-candidate.json --yes || true
           else
             gh api "repos/${GITHUB_REPOSITORY}/releases" \
               -f tag_name="$TAG" -f target_commitish="${GITHUB_SHA}" \
-              -f name="smart-tag 0.2.0 (${GITHUB_SHA})" \
+              -f name="smart-tag 0.1.0 (${GITHUB_SHA})" \
               -f body="Source candidate for ${GITHUB_SHA}. Community review is required." \
               -F draft=true -F prerelease=true -f make_latest=false >/dev/null
           # 注意：make_latest 在 Releases API 里是字符串枚举 ("true"/"false"/"legacy")，
           # 不能用 -F（会把 false 转成 JSON 布尔值，报 HTTP 422），必须用 -f 发字符串。
           fi
-          gh release upload "$TAG" target/pixivdownload-plugin-smart-tag-0.2.0.jar source-candidate.json --clobber
+          gh release upload "$TAG" target/pixivdownload-plugin-smart-tag-0.1.0.jar source-candidate.json --clobber

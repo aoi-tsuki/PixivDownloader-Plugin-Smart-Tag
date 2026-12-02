@@ -64,11 +64,11 @@
 - 构建配置 id `maven-java25-v1`：社区 `scripts/build-profiles.mjs`（SDK 2.0 / Java 25 工程）。
 - 离线复现检查：同一台 CI 机器上 `clean verify` 两次（第二次 `-o` 离线），包字节必须一致；pom 已固定 `project.build.outputTimestamp` 与 MANIFEST 的 `Built-By` / `Build-Jdk`，否则同一份源码在不同机器上打出的包字节会不同，社区隔离重建核对不过。
 
-未核对的点：官方模板的离线复现具体做法、`source-candidate.json` 里 `artifactPath` 的取值（本文件取真实产物路径 `target/pixivdownload-plugin-smart-tag-0.2.0.jar`；测试夹具里是 `target/plugin.jar`，模板工程可能把产物重命名为 `plugin.jar`）、以及投稿向导的 SDK 解析器是否还校验其他字段。推送后先在 GitHub 上看候选 CI 是否跑通；投稿向导若报候选不符，以官方模板为准改。
+未核对的点：官方模板的离线复现具体做法、`source-candidate.json` 里 `artifactPath` 的取值（本文件取真实产物路径 `target/pixivdownload-plugin-smart-tag-0.1.0.jar`；测试夹具里是 `target/plugin.jar`，模板工程可能把产物重命名为 `plugin.jar`）、以及投稿向导的 SDK 解析器是否还校验其他字段。推送后先在 GitHub 上看候选 CI 是否跑通；投稿向导若报候选不符，以官方模板为准改。
 
-## 当前状态（2026-12-02，0.2.0）
+## 当前状态（2026-12-03，0.1.0）
 
-- 0.2.0 改为看图打标签：经多模态推理契约把第一页图片 + 文本发给模型，
+- 看图打标签：经多模态推理契约把第一页图片 + 文本发给模型，
   无图片能力时降级纯文本；51 个测试全过（本机编译 + 单测），完整构建以候选 CI 为准。
 - 作者 aoi-tsuki；groupId `top.aoitsuki.pixivdownload`、包名
   `top.aoitsuki.pixivdownload.smarttag`；许可证 MIT（`LICENSE` + pom
