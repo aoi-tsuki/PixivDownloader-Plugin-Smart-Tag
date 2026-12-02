@@ -21,7 +21,7 @@ class SmartTagControllerTest {
     private static SmartTagController controller(SmartTagTestFakes.FakeDatabase db,
                                                SmartTagTestFakes.FakeAi ai,
                                                SmartTagTestFakes.FakeMetadata meta) {
-        return new SmartTagController(new SmartTagService(ai), new SmartTagStore(db), meta);
+        return new SmartTagController(new SmartTagService(ai), new SmartTagStore(db), meta, null);
     }
 
     @Test
@@ -150,5 +150,52 @@ class SmartTagControllerTest {
         var err = assertThrows(ResponseStatusException.class,
                 () -> c.startJob(new SmartTagController.StartJobRequest(List.of(), false)));
         assertEquals(HttpStatus.BAD_REQUEST, err.getStatusCode());
+    }
+
+    @Test
+    void tagOneSendsThumbnailImageToMultimodal() throws Exception {
+        var db = new SmartTagTestFakes.FakeDatabase();
+        var ai = new SmartTagTestFakes.FakeAi();
+        var mm = new SmartTagTestFakes.FakeMultimodal();
+        var meta = new SmartTagTestFakes.FakeMetadata();
+        meta.put(42L, "月夜", "画师A");
+        var thumb = java.nio.file.Files.createTempFile("smart-tag-thumb", ".jpg");
+        java.nio.file.Files.write(thumb,
+                new byte[]{(byte) 0xFF, (byte) 0xD8, (byte) 0xFF, 1, 2, 3, 4});
+        var assets = new SmartTagTestFakes.FakeAssets();
+        assets.thumbnailPath = thumb;
+        db.session.queryResults.add(List.of());
+        db.session.queryResults.add(List.of());
+        db.session.queryResults.add(List.of());
+        var relation = new java.util.HashMap<String, Object>();
+        relation.put("tag_id", 101L);
+        relation.put("source", "ai");
+        relation.put("confidence", 0.9);
+        relation.put("fingerprint", null);
+        db.session.queryResults.add(List.of(relation));
+        db.session.queryResults.add(List.of(Map.of("display_name", "月夜")));
+        var service = new SmartTagService(ai, new SmartTagTestFakes.FakeServices(mm));
+        var c = new SmartTagController(service, new SmartTagStore(db), meta, assets);
+        try {
+            var out = c.tagOne(42L, new SmartTagController.TagOneRequest(false));
+            assertEquals("月夜下的猫", out.summary());
+            assertEquals(1, assets.thumbnailCalls);
+            assertEquals(1, mm.inferCalls);
+            assertEquals(7, mm.uploadedBytes);
+            assertEquals(0, ai.chatCalls);
+        } finally {
+            java.nio.file.Files.deleteIfExists(thumb);
+        }
+    }
+
+    @Test
+    void mediaTypeDetectionByMagicBytes() {
+        assertEquals("image/jpeg", SmartTagController.mediaTypeOf(
+                new byte[]{(byte) 0xFF, (byte) 0xD8, (byte) 0xFF}));
+        assertEquals("image/png", SmartTagController.mediaTypeOf(
+                new byte[]{(byte) 0x89, 'P', 'N', 'G', 0, 0, 0, 0}));
+        assertEquals("image/webp", SmartTagController.mediaTypeOf(
+                new byte[]{'R', 'I', 'F', 'F', 0, 0, 0, 0, 'W', 'E', 'B', 'P'}));
+        assertEquals(null, SmartTagController.mediaTypeOf(new byte[]{'G', 'I', 'F'}));
     }
 }

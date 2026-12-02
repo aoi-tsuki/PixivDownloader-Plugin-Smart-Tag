@@ -14,12 +14,23 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class SmartTagPluginConfigurationTest {
 
     private static AnnotationConfigApplicationContext context(boolean withAi) {
+        return context(withAi, false);
+    }
+
+    private static AnnotationConfigApplicationContext context(boolean withAi,
+                                                              boolean withMultimodal) {
         var ctx = new AnnotationConfigApplicationContext();
         ctx.getBeanFactory().registerSingleton("pluginDatabase",
                 new SmartTagTestFakes.FakeDatabase());
         if (withAi) {
             ctx.getBeanFactory().registerSingleton("aiChatClient",
                     new SmartTagTestFakes.FakeAi());
+        }
+        if (withMultimodal) {
+            ctx.getBeanFactory().registerSingleton("pluginServices",
+                    new SmartTagTestFakes.FakeServices(new SmartTagTestFakes.FakeMultimodal()));
+            ctx.getBeanFactory().registerSingleton("workAssetService",
+                    new SmartTagTestFakes.FakeAssets());
         }
         ctx.getBeanFactory().registerSingleton("workQueryService",
                 new SmartTagTestFakes.FakeWorks());
@@ -47,6 +58,15 @@ class SmartTagPluginConfigurationTest {
             assertFalse(ctx.getBean(SmartTagService.class).isAvailable());
             assertNotNull(ctx.getBean(SmartTagController.class));
             assertNotNull(ctx.getBean(SmartTagCollections.class));
+        }
+    }
+
+    @Test
+    void serviceAvailableWithMultimodalOnly() {
+        try (var ctx = context(false, true)) {
+            assertTrue(ctx.getBean(SmartTagService.class).isAvailable());
+            assertTrue(ctx.getBean(SmartTagService.class).multimodalReady());
+            assertNotNull(ctx.getBean(SmartTagController.class));
         }
     }
 }

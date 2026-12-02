@@ -9,6 +9,12 @@ import top.sywyar.pixivdownload.ai.model.AiChatResult;
 import top.sywyar.pixivdownload.core.work.model.WorkMetadata;
 import top.sywyar.pixivdownload.core.work.model.WorkType;
 import top.sywyar.pixivdownload.core.work.service.WorkMetadataRepository;
+import top.sywyar.pixivdownload.multimodal.api.MultimodalInference;
+import top.sywyar.pixivdownload.plugin.api.service.PluginServices;
+import top.sywyar.pixivdownload.plugin.api.service.ServiceBinding;
+import top.sywyar.pixivdownload.plugin.api.service.ServiceBindingScope;
+import top.sywyar.pixivdownload.plugin.api.service.ServiceKey;
+import top.sywyar.pixivdownload.plugin.api.service.ServiceProvider;
 import top.sywyar.pixivdownload.plugin.api.storage.PluginDatabase;
 import top.sywyar.pixivdownload.plugin.api.storage.relational.DatabaseSession;
 import top.sywyar.pixivdownload.plugin.api.storage.relational.Expression;
@@ -322,6 +328,144 @@ final class SmartTagTestFakes {
         public Map<Long, Long> countBySeries(
                 top.sywyar.pixivdownload.core.work.model.WorkType type,
                 top.sywyar.pixivdownload.core.work.model.WorkRestriction restriction) {
+            throw new UnsupportedOperationException();
+        }
+    }
+
+    /** 假多模态提供者：能力 / 状态 / 回复可预置，记录上传与推理调用。 */
+    static final class FakeMultimodal implements MultimodalInference {
+        String json = "{\"tags\": [\"月夜\", \"猫\"], \"summary\": \"月夜下的猫\", \"confidence\": 0.9}";
+        String fingerprint = "mm-fp-1";
+        boolean configured = true;
+        List<String> mediaTypes = List.of("image/jpeg", "image/png", "image/webp");
+        Status openStatus = Status.OK;
+        Status inferStatus = Status.OK;
+        int mediaUnavailableTimes;
+        int openCalls;
+        int appendCalls;
+        int inferCalls;
+        int closeCalls;
+        int uploadedBytes;
+        Request lastRequest;
+
+        @Override
+        public Capabilities capabilities() {
+            return new Capabilities(configured, configured ? fingerprint : "",
+                    mediaTypes, 20, 6 * 1024 * 1024, 12 * 1024 * 1024,
+                    131072, 256, 2048, 262144);
+        }
+
+        @Override
+        public Upload open(String mediaType, int length) {
+            openCalls++;
+            return new Upload(openStatus,
+                    openStatus == Status.OK ? java.util.UUID.randomUUID() : null);
+        }
+
+        @Override
+        public Status append(java.util.UUID media, int offset, byte[] bytes) {
+            appendCalls++;
+            uploadedBytes += bytes.length;
+            return Status.OK;
+        }
+
+        @Override
+        public Result infer(Request request) {
+            inferCalls++;
+            lastRequest = request;
+            if (mediaUnavailableTimes > 0) {
+                mediaUnavailableTimes--;
+                return new Result(Status.MEDIA_UNAVAILABLE, null, null, null, null, null);
+            }
+            return new Result(inferStatus,
+                    inferStatus == Status.OK ? json : null, "stop", null, null, null);
+        }
+
+        @Override
+        public void close(java.util.UUID media) {
+            closeCalls++;
+        }
+    }
+
+    /** 假服务查找：只认多模态键，提供者可缺席。 */
+    static final class FakeServices implements PluginServices {
+        MultimodalInference multimodal;
+
+        FakeServices(MultimodalInference multimodal) {
+            this.multimodal = multimodal;
+        }
+
+        @Override
+        @SuppressWarnings("unchecked")
+        public <T> Optional<T> find(ServiceKey<T> key) {
+            if (multimodal != null && SmartTagPlugin.MULTIMODAL_KEY.equals(key)) {
+                return Optional.of((T) multimodal);
+            }
+            return Optional.empty();
+        }
+
+        @Override
+        public <T> List<ServiceProvider<T>> findAll(ServiceKey<T> key) {
+            return find(key).map(s -> List.of(new ServiceProvider<>(null, s)))
+                    .orElseGet(List::of);
+        }
+
+        @Override
+        public ServiceBinding bind(List<ServiceKey<?>> keys,
+                                   java.util.function.Consumer<ServiceBindingScope> activation) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public ServiceBinding bindAll(List<ServiceKey<?>> keys,
+                                      java.util.function.Consumer<ServiceBindingScope> activation) {
+            throw new UnsupportedOperationException();
+        }
+    }
+
+    /** 假本地资产服务：缩略图指向预置文件（或缺席），其余方法不用。 */
+    static final class FakeAssets
+            implements top.sywyar.pixivdownload.core.work.service.WorkAssetService {
+        java.nio.file.Path thumbnailPath;
+        int thumbnailCalls;
+
+        @Override
+        public Optional<top.sywyar.pixivdownload.core.work.model.LocalWorkAsset> findAsset(
+                WorkType workType, long workId) {
+            return Optional.empty();
+        }
+
+        @Override
+        public Optional<top.sywyar.pixivdownload.core.work.model.WorkAssetFile> existingThumbnail(
+                WorkType workType, long workId, int page) {
+            return Optional.empty();
+        }
+
+        @Override
+        public Optional<top.sywyar.pixivdownload.core.work.model.WorkAssetFile> thumbnail(
+                WorkType workType, long workId, int page) {
+            return thumbnail(workType, workId, page, 0);
+        }
+
+        @Override
+        public Optional<top.sywyar.pixivdownload.core.work.model.WorkAssetFile> thumbnail(
+                WorkType workType, long workId, int page, int maximumEdge) {
+            thumbnailCalls++;
+            if (thumbnailPath == null) {
+                return Optional.empty();
+            }
+            return Optional.of(new top.sywyar.pixivdownload.core.work.model.WorkAssetFile(
+                    page, thumbnailPath, "jpg"));
+        }
+
+        @Override
+        public Optional<top.sywyar.pixivdownload.core.work.model.WorkAssetFile> rawFile(
+                WorkType workType, long workId, int page) {
+            return Optional.empty();
+        }
+
+        @Override
+        public boolean deleteLocalFiles(WorkType workType, long workId) {
             throw new UnsupportedOperationException();
         }
     }

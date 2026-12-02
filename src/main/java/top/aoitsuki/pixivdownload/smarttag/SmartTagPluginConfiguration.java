@@ -5,9 +5,11 @@ import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import top.sywyar.pixivdownload.ai.AiChatClient;
 import top.sywyar.pixivdownload.core.work.query.WorkQuery;
+import top.sywyar.pixivdownload.core.work.service.WorkAssetService;
 import top.sywyar.pixivdownload.core.work.service.WorkMetadataRepository;
 import top.sywyar.pixivdownload.core.work.service.WorkQueryService;
 import top.sywyar.pixivdownload.plugin.api.plugin.PluginManagedBean;
+import top.sywyar.pixivdownload.plugin.api.service.PluginServices;
 import top.sywyar.pixivdownload.plugin.api.storage.PluginDatabase;
 
 /**
@@ -17,22 +19,23 @@ import top.sywyar.pixivdownload.plugin.api.storage.PluginDatabase;
  * 的文档：业务 Bean 的配置类由装配方显式提供，不通过插件主接口返回；插件主类本身
  * 不得携带 Spring 注解。本类按约定的 {@code XxxPluginConfiguration} 命名
  * （与 {@link SmartTagPlugin} 同包同名前缀），在包描述符里用
- * {@code pixiv.configuration-classes} 声明（键名已对照官方 Douyin 插件描述符核对）。
+ * {@code pixiv.configuration-classes} 声明。
  *
  * <p>注入来源（全部由宿主在子上下文里提供，本插件不自己创建）：
  * <ul>
  *   <li>{@link PluginDatabase}：本插件的私有库入口（privateSchema 的三张表），宿主必给。</li>
- *   <li>{@link AiChatClient}：AI 插件提供的纯文本聊天客户端；AI 未配置 / 未安装时缺席，
- *       用 {@link ObjectProvider} 取到空，{@link SmartTagService} 退化为“只做标签管理”，
- *       不报错、不自动调用。</li>
- *   <li>{@link WorkQueryService} / {@link WorkMetadataRepository}：宿主画廊的只读查询服务；
- *       缺席时智能收藏夹与“按作品 id 打标签”返回 503，标签管理本身不受影响。</li>
+ *   <li>{@link PluginServices}：跨插件服务查找；多模态推理经
+ *       {@link SmartTagPlugin#MULTIMODAL_KEY} 导入（契约
+ *       {@code multimodal-inference-contract}，描述符里声明为必需依赖，
+ *       由宿主自动安装契约包；提供者 AI 插件缺席时查找为空，降级纯文本）。</li>
+ *   <li>{@link AiChatClient}：AI 插件提供的纯文本聊天客户端（降级路径）；
+ *       AI 未配置 / 未安装时缺席，用 {@link ObjectProvider} 取到空，
+ *       {@link SmartTagService} 退化为“只做标签管理”，不报错、不自动调用。</li>
+ *   <li>{@link WorkQueryService} / {@link WorkMetadataRepository} /
+ *       {@link WorkAssetService}：宿主画廊的只读查询与本地资产服务（取作品第一页
+ *       缩略图作图片输入）；缺席时智能收藏夹与“按作品 id 打标签”返回 503，
+ *       或退化为纯文本打标签，标签管理本身不受影响。</li>
  * </ul>
- *
- * <p>注意：不要在这里用 {@code PluginServices} / {@code ServiceKey} 去取服务——
- * 宿主接缝导入键的 contractId 未在 SDK jar 里给出（见 README“运行时核对”一节），
- * 编造 contractId 会导致装配被拒；先用 Spring 子上下文的标准注入，等宿主侧
- * 确认了 ai 契约包 id 后再决定是否在 {@code SmartTagPlugin.serviceImports()} 里补声明。
  */
 @Configuration
 @PluginManagedBean
@@ -44,8 +47,10 @@ public class SmartTagPluginConfiguration {
     }
 
     @Bean
-    public SmartTagService smartTagService(ObjectProvider<AiChatClient> aiChatClient) {
-        return new SmartTagService(aiChatClient.getIfAvailable());
+    public SmartTagService smartTagService(ObjectProvider<AiChatClient> aiChatClient,
+                                           ObjectProvider<PluginServices> pluginServices) {
+        return new SmartTagService(aiChatClient.getIfAvailable(),
+                pluginServices.getIfAvailable());
     }
 
     @Bean
@@ -56,8 +61,10 @@ public class SmartTagPluginConfiguration {
 
     @Bean
     public SmartTagController smartTagController(SmartTagService service, SmartTagStore store,
-                                                ObjectProvider<WorkMetadataRepository> metadata) {
-        return new SmartTagController(service, store, metadata.getIfAvailable());
+                                                ObjectProvider<WorkMetadataRepository> metadata,
+                                                ObjectProvider<WorkAssetService> assets) {
+        return new SmartTagController(service, store, metadata.getIfAvailable(),
+                assets.getIfAvailable());
     }
 
     @Bean

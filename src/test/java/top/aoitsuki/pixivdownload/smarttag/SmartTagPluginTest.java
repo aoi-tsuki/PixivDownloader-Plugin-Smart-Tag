@@ -64,4 +64,13 @@ class SmartTagPluginTest {
         assertEquals(8, maxTags.maxValue());
         assertEquals("8", maxTags.defaultValue());
     }
+
+    @Test
+    void serviceImportsDeclaresMultimodalContract() {
+        var imports = plugin.serviceImports();
+        assertEquals(1, imports.size());
+        assertEquals("multimodal-inference-contract", imports.get(0).contractId());
+        assertEquals(top.sywyar.pixivdownload.multimodal.api.MultimodalInference.class,
+                imports.get(0).type());
+    }
 }

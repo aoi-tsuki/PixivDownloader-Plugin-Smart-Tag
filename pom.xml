@@ -10,10 +10,10 @@
 
   <groupId>top.aoitsuki.pixivdownload</groupId>
   <artifactId>pixivdownload-plugin-smart-tag</artifactId>
-  <version>0.1.0</version>
+  <version>0.2.0</version>
   <packaging>jar</packaging>
   <name>PixivDownloader Smart Tag Plugin</name>
-  <description>AI-assisted tagging for downloaded Pixiv artworks (text-only: title, description and Pixiv tags).</description>
+  <description>AI-assisted tagging for downloaded Pixiv artworks (image + text via the multimodal inference contract, text-only fallback).</description>
   <url>https://github.com/aoi-tsuki/PixivDownloader-Plugin-Smart-Tag</url>
 
   <licenses>
@@ -47,7 +47,7 @@
          实际提交时按发布提交的日期更新）；MANIFEST 的 Built-By / Build-Jdk
          由下面 maven-jar-plugin 的 manifestEntries 固定，避免因构建机器
          用户名或 JDK 小版本不同导致包字节不同，社区隔离重建才能核对通过。 -->
-    <project.build.outputTimestamp>2026-12-01T00:00:00Z</project.build.outputTimestamp>
+    <project.build.outputTimestamp>2026-12-02T00:00:00Z</project.build.outputTimestamp>
     <!-- SDK 2.0.0 verified on Maven Central 2026-12-01:
          group io.github.sywyar.pixivdownloader, artifact pixivdownload-sdk,
          latest/release 2.0.0 (metadata lastUpdated 20261128105853).
@@ -61,6 +61,21 @@
       <artifactId>pixivdownload-sdk</artifactId>
       <version>${sdk.version}</version>
       <scope>provided</scope>
+    </dependency>
+    <!-- 多模态推理契约 API：按插件开发文档，从官方契约插件包
+         multimodal-inference-contract 1.0.0 取出 lib 里的原始 API JAR，
+         作为 provided 等价依赖参与编译，不打进本插件包（运行时由契约包承载）。
+         来源包：PixivDownloader-plugins 发布 multimodal-inference-contract-v1.0.0，
+         包 SHA-256 fcbda425d19fe8224ffb10fe6667d26c5675df8aa4717222eb19b6181e151911
+         （与官方 manifest 一致）；本 JAR 的 SHA-256 为
+         1323d2cbfbf29f12ca5c543d98cfbdbc363de1854562d850dc7433370961b5ce，
+         与包内 plugin.properties 的 pixiv.contract-sha256 一致。 -->
+    <dependency>
+      <groupId>top.sywyar.pixivdownload</groupId>
+      <artifactId>pixivdownload-multimodal-inference-api</artifactId>
+      <version>1.0.0</version>
+      <scope>system</scope>
+      <systemPath>${project.basedir}/lib/pixivdownload-multimodal-inference-api.jar</systemPath>
     </dependency>
     <dependency>
       <groupId>org.junit.jupiter</groupId>

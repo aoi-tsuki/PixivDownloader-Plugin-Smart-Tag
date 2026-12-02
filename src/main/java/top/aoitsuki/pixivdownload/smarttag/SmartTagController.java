@@ -14,9 +14,12 @@ import org.springframework.web.server.ResponseStatusException;
 import top.sywyar.pixivdownload.ai.AiClientException;
 import top.sywyar.pixivdownload.core.work.model.WorkMetadata;
 import top.sywyar.pixivdownload.core.work.model.WorkType;
+import top.sywyar.pixivdownload.core.work.service.WorkAssetService;
 import top.sywyar.pixivdownload.core.work.service.WorkMetadataRepository;
 import top.sywyar.pixivdownload.plugin.api.plugin.PluginManagedBean;
 
+import java.io.IOException;
+import java.nio.file.Files;
 import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
@@ -33,8 +36,9 @@ import java.util.concurrent.Executors;
  * <p>路由由 {@link SmartTagPlugin#routes()} 声明为
  * {@code /api/plugins/smart-tag/**}（GUI 访问策略）；本类只提供端点实现，不声明路由。
  * 所有写操作只动本插件的私有库（{@link SmartTagStore}），不改写 Pixiv 原生标签、
- * 不删除作品。打标签的输入文本来自画廊元数据（{@link WorkMetadataRepository}），
- * 只用标题、简介、Pixiv 原生标签和作者——不看图。
+ * 不删除作品。打标签的输入来自画廊元数据（{@link WorkMetadataRepository} 的
+ * 标题、简介、Pixiv 原生标签和作者）与本地资产（{@link WorkAssetService} 的
+ * 第一页缩略图）；多模态不可用时只用文本。
  *
  * <p>发现方式（需宿主运行时验证）：本类带 {@link PluginManagedBean} 标记，由
  * {@link SmartTagPluginConfiguration} 以 {@code @Bean} 形式提供给宿主子上下文；
@@ -69,6 +73,7 @@ public class SmartTagController {
     private final SmartTagService service;
     private final SmartTagStore store;
     private final WorkMetadataRepository metadata;
+    private final WorkAssetService assets;
     private final ExecutorService jobs = Executors.newSingleThreadExecutor(r -> {
         var t = new Thread(r, "smart-tag-batch");
         t.setDaemon(true);
@@ -77,10 +82,11 @@ public class SmartTagController {
     private final Map<String, String> runningJobs = new ConcurrentHashMap<>();
 
     public SmartTagController(SmartTagService service, SmartTagStore store,
-                              WorkMetadataRepository metadata) {
+                              WorkMetadataRepository metadata, WorkAssetService assets) {
         this.service = service;
         this.store = store;
         this.metadata = metadata;
+        this.assets = assets;
     }
 
     /** 列出一件作品上的 AI / 人工标签。 */
@@ -105,8 +111,8 @@ public class SmartTagController {
 
     /**
      * 给一件作品打标签：从画廊元数据取标题 / 简介 / Pixiv 原生标签 / 作者，
-     * 调 AI（纯文本）后把结果存进私有库。已有标签且 {@code overwrite=false}
-     * 时返回 409，不静默覆盖。
+     * 多模态可用时再带上第一页图片，调 AI 后把结果存进私有库。已有标签且
+     * {@code overwrite=false} 时返回 409，不静默覆盖。
      */
     @PostMapping("/artworks/{artworkId}/tag")
     public TagOneResponse tagOne(@PathVariable long artworkId,
@@ -128,6 +134,10 @@ public class SmartTagController {
             throw unavailable(e);
         } catch (AiClientException e) {
             throw new ResponseStatusException(HttpStatus.BAD_GATEWAY, "smart-tag.ai-failed", e);
+        } catch (SmartTagAiException e) {
+            throw new ResponseStatusException(HttpStatus.BAD_GATEWAY, e.errorKey(), e);
+        } catch (IllegalStateException e) {
+            throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, e.getMessage(), e);
         }
     }
 
@@ -234,7 +244,8 @@ public class SmartTagController {
                 store.saveResult(artworkId, result, SmartTagStore.SOURCE_AI, session.fingerprint());
                 cursor = artworkId;
                 checkpoint(jobId, cursor, session.fingerprint(), "running", null);
-            } catch (AiClientException | SQLException | IllegalStateException e) {
+            } catch (AiClientException | SQLException | IllegalStateException
+                     | SmartTagAiException e) {
                 checkpoint(jobId, cursor, session.fingerprint(), "failed", e.getMessage());
                 runningJobs.remove(jobId);
                 return;
@@ -254,7 +265,13 @@ public class SmartTagController {
         }
     }
 
-    /** 从画廊元数据拼打标签输入；作品不存在时 404。只用文本字段。 */
+    /** 缩略图最长边（像素）：够模型看清画面，又不把原图整张发出去。 */
+    private static final int IMAGE_MAX_EDGE = 1024;
+
+    /** 图片字节硬上限：与 AI 插件公布的单图上限（6 MiB）一致，超了就不带图。 */
+    private static final int IMAGE_MAX_BYTES = 6 * 1024 * 1024;
+
+    /** 从画廊元数据拼打标签输入；作品不存在时 404。多模态可用时带上第一页图片。 */
     private SmartTagService.SmartTagInput toInput(long artworkId) {
         if (metadata == null) {
             throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE,
@@ -268,7 +285,54 @@ public class SmartTagController {
                 meta.title(),
                 meta.description(),
                 meta.tags().stream().map(t -> t.name()).toList(),
-                meta.authorName());
+                meta.authorName(),
+                service.multimodalReady() ? loadImage(artworkId) : null);
+    }
+
+    /**
+     * 取作品第一页缩略图作图片输入。资产服务缺席、缩略图不可得、类型不支持
+     * （动图等）或超上限时返回 null，服务层自动降级纯文本，不报错。
+     */
+    private SmartTagService.SmartTagInput.Image loadImage(long artworkId) {
+        if (assets == null) {
+            return null;
+        }
+        try {
+            var thumb = assets.thumbnail(WorkType.ARTWORK, artworkId, 0, IMAGE_MAX_EDGE);
+            if (thumb.isEmpty()) {
+                return null;
+            }
+            var path = thumb.get().path();
+            if (Files.size(path) > IMAGE_MAX_BYTES) {
+                return null;
+            }
+            byte[] bytes = Files.readAllBytes(path);
+            String mediaType = mediaTypeOf(bytes);
+            return mediaType == null ? null
+                    : new SmartTagService.SmartTagInput.Image(mediaType, bytes);
+        } catch (IOException e) {
+            return null;
+        }
+    }
+
+    /** 按魔数判图片类型（声明类型须与内容一致，契约会核对）；不支持返回 null。 */
+    static String mediaTypeOf(byte[] bytes) {
+        if (bytes.length >= 3
+                && (bytes[0] & 0xFF) == 0xFF && (bytes[1] & 0xFF) == 0xD8
+                && (bytes[2] & 0xFF) == 0xFF) {
+            return "image/jpeg";
+        }
+        if (bytes.length >= 8
+                && (bytes[0] & 0xFF) == 0x89 && bytes[1] == 'P' && bytes[2] == 'N'
+                && bytes[3] == 'G') {
+            return "image/png";
+        }
+        if (bytes.length >= 12
+                && bytes[0] == 'R' && bytes[1] == 'I' && bytes[2] == 'F' && bytes[3] == 'F'
+                && bytes[8] == 'W' && bytes[9] == 'E' && bytes[10] == 'B' && bytes[11] == 'P') {
+            return "image/webp";
+        }
+        return null;
     }
 
     private static ResponseStatusException unavailable(SQLException e) {

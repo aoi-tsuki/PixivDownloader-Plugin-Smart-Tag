@@ -5,86 +5,276 @@ import top.sywyar.pixivdownload.ai.AiClientException;
 import top.sywyar.pixivdownload.ai.model.AiChatMessage;
 import top.sywyar.pixivdownload.ai.model.AiChatOptions;
 import top.sywyar.pixivdownload.ai.model.AiChatResult;
+import top.sywyar.pixivdownload.multimodal.api.MultimodalInference;
+import top.sywyar.pixivdownload.plugin.api.service.PluginServices;
+import top.sywyar.pixivdownload.plugin.api.service.ServiceAccessException;
 import tools.jackson.core.JacksonException;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Objects;
 
 /**
- * 智能标签服务（骨架，核心调用逻辑已按主仓库的 AiChatClient 接口写好）。
+ * 智能标签服务：优先看图打标签，没有图片能力时降级为纯文本。
  *
- * <p>关键点，来自主仓库核对：
+ * <p>两条路径，共用同一份用户 AI 配置（AI 插件的服务商 / 模型 / 凭据，本插件不接触密钥）：
  * <ul>
- *   <li>{@code AiChatClient.chat(callType, messages, options)} 是纯文本聊天，
- *       {@code AiChatMessage} 只有 {@code role} + 文本 {@code content}，没有图片输入。</li>
- *   <li>持久批量任务要先 {@code bind()} 固定本次执行的客户端，并用
- *       {@code configurationFingerprint()} 做中断恢复校验；配置变了就暂停并保留检查点。</li>
- *   <li>{@code AiChatOptions.json()} 要求模型返回 JSON 对象，便于解析标签列表。</li>
+ *   <li><b>多模态（主路径）</b>：经契约 {@code multimodal-inference-contract} 的
+ *       {@link MultimodalInference} 把作品第一页图片 + 标题 / 简介 / 原生标签 / 作者
+ *       一起发给模型。每次操作前用 {@code PluginServices.find} 检查提供者，
+ *       按 {@code capabilities()} 的上限校验图片与文本，上传句柄在 finally 里关闭。</li>
+ *   <li><b>纯文本（降级）</b>：提供者缺席、AI 未配置、作品没有可用图片，或提供者返回
+ *       {@code UNSUPPORTED} 时，走 {@link AiChatClient} 只用文本打标签（0.1.0 的行为）。
+ *       {@code REJECTED} 等明确失败不降级、不自动重试，按状态抛
+ *       {@link SmartTagAiException}。</li>
  * </ul>
+ *
+ * <p>持久批量任务在 {@link #beginBatch()} 时记下配置指纹（多模态用
+ * {@code capabilities().fingerprint()}，纯文本用 {@code configurationFingerprint()}），
+ * 恢复 / 继续时以 {@code expectedFingerprint} 校验；配置变了就暂停并保留检查点，
+ * 不静默用新配置重跑。
  */
 public class SmartTagService {
 
     public static final String CALL_TYPE = "smart-tag.v1";
 
     private final AiChatClient ai;
+    private final PluginServices services;
 
-    public SmartTagService(AiChatClient ai) {
+    public SmartTagService(AiChatClient ai, PluginServices services) {
         this.ai = ai;
+        this.services = services;
     }
 
+    /** 只有纯文本客户端的构造（多模态提供者缺席时的等价形态）。 */
+    public SmartTagService(AiChatClient ai) {
+        this(ai, null);
+    }
+
+    /** 多模态或纯文本任一路径可用即可打标签。 */
     public boolean isAvailable() {
+        return multimodal() != null || textAvailable();
+    }
+
+    /** 多模态提供者在场且已配置（调用方据此决定要不要准备图片）。 */
+    public boolean multimodalReady() {
+        return multimodal() != null;
+    }
+
+    private boolean textAvailable() {
         return ai != null && ai.isConfigured();
     }
 
     /**
-     * 开始一次持久批量任务：固定本次执行的 AI 客户端并记下配置指纹。
+     * 当前可用的多模态提供者：缺席、未配置或代理已失效时返回 null。
+     * 多个提供者（AMBIGUOUS）不猜，同样按不可用处理并降级纯文本。
+     */
+    private MultimodalInference multimodal() {
+        if (services == null) {
+            return null;
+        }
+        try {
+            var inference = services.find(SmartTagPlugin.MULTIMODAL_KEY).orElse(null);
+            if (inference == null || !inference.capabilities().configured()) {
+                return null;
+            }
+            return inference;
+        } catch (ServiceAccessException e) {
+            return null;
+        }
+    }
+
+    /**
+     * 开始一次持久批量任务并记下配置指纹。
      *
-     * <p>按翻译插件的模式：{@code bind()} 拿到的客户端只供本次执行使用，不得持久化或跨重启保存；
-     * {@code configurationFingerprint()} 是中断恢复校验用的配置身份，不含凭据。
-     * 绑定不支持或能力缺席时抛 {@link IllegalStateException}，调用方应暂停任务并保留检查点。
+     * <p>多模态可用时走多模态会话；否则退到纯文本会话（{@code bind()} 固定本次执行
+     * 的客户端）。两条路径都不可用、或纯文本绑定不支持时抛
+     * {@link IllegalStateException}，调用方应暂停任务并保留检查点。
      */
     public SmartTagBatchSession beginBatch() {
-        if (!isAvailable()) {
+        var inference = multimodal();
+        if (inference != null) {
+            return SmartTagBatchSession.multimodal(this, inference.capabilities().fingerprint());
+        }
+        if (!textAvailable()) {
             throw new IllegalStateException("smart-tag.ai-unavailable");
         }
         var bound = ai.bind()
                 .orElseThrow(() -> new IllegalStateException("smart-tag.ai-bind-unavailable"));
-        return new SmartTagBatchSession(bound, ai, ai.configurationFingerprint().orElse(null));
+        return SmartTagBatchSession.text(this, bound, ai, ai.configurationFingerprint().orElse(null));
     }
 
-    /** 打标签用的消息列表（系统提示词 + 作品文本），单次与批量共用。 */
+    /** 批量会话的指纹是否已失效（配置变了或提供者撤回 = 本次任务应暂停）。 */
+    boolean isSessionStale(SmartTagBatchSession.Mode mode, String fingerprint,
+                           AiChatClient textSource) {
+        return switch (mode) {
+            case MULTIMODAL -> {
+                var inference = multimodal();
+                yield inference == null
+                        || !Objects.equals(inference.capabilities().fingerprint(), fingerprint);
+            }
+            case TEXT -> !Objects.equals(
+                    textSource.configurationFingerprint().orElse(null), fingerprint);
+        };
+    }
+
+    /**
+     * 给一件作品打标签：有图片且多模态可用时看图，否则纯文本。
+     * 不改写 Pixiv 原生标签。
+     */
+    public SmartTagResult tagOne(SmartTagInput input) throws AiClientException {
+        var inference = multimodal();
+        if (inference != null && input.image() != null) {
+            var result = tagWithImage(inference, input, inference.capabilities().fingerprint());
+            if (result != null) {
+                return result;
+            }
+            // UNSUPPORTED / 能力上限不允许这张图：降级纯文本（契约建议换用其它输入）。
+        }
+        return tagWithText(input, null, null);
+    }
+
+    /** 批量会话内打标签：指纹校验由会话先行，这里按会话模式执行。 */
+    SmartTagResult tagOneInSession(SmartTagBatchSession session, SmartTagInput input)
+            throws AiClientException {
+        return switch (session.mode()) {
+            case MULTIMODAL -> {
+                var inference = multimodal();
+                if (inference == null) {
+                    throw new IllegalStateException("smart-tag.config-changed");
+                }
+                if (input.image() != null) {
+                    var result = tagWithImage(inference, input, session.fingerprint());
+                    if (result != null) {
+                        yield result;
+                    }
+                }
+                // 本件没有可用图片或提供者不支持：同一配置下用纯文本补上。
+                yield tagWithText(input, null, null);
+            }
+            case TEXT -> tagWithText(input, session.boundTextClient(), session.fingerprint());
+        };
+    }
+
+    /**
+     * 看图打标签。返回 null 表示应降级纯文本（UNSUPPORTED 或能力上限不允许）；
+     * 配置变化抛 {@link IllegalStateException}（暂停信号），其余失败状态抛
+     * {@link SmartTagAiException}。
+     */
+    private SmartTagResult tagWithImage(MultimodalInference inference, SmartTagInput input,
+                                        String expectedFingerprint) {
+        var caps = inference.capabilities();
+        var image = input.image();
+        String system = SmartTagPrompt.SYSTEM_IMAGE;
+        String user = SmartTagPrompt.forWork(input);
+        if (!caps.mediaTypes().contains(image.mediaType())
+                || caps.maxMediaPerRequest() < 1
+                || image.bytes().length == 0
+                || image.bytes().length > caps.maxMediaBytes()
+                || image.bytes().length > caps.maxRequestMediaBytes()
+                || caps.maxMessages() < 2
+                || caps.maxParts() < 3
+                || system.length() + user.length() > caps.maxTextChars()) {
+            return null;
+        }
+        // MEDIA_UNAVAILABLE（句柄失效）按契约重新上传一次；其余状态不重试。
+        for (int attempt = 0; attempt < 2; attempt++) {
+            var upload = inference.open(image.mediaType(), image.bytes().length);
+            if (upload.status() != MultimodalInference.Status.OK) {
+                return onStatus(upload.status());
+            }
+            try {
+                byte[] bytes = image.bytes();
+                for (int offset = 0; offset < bytes.length; offset += MultimodalInference.CHUNK_BYTES) {
+                    var appended = inference.append(upload.media(), offset, Arrays.copyOfRange(
+                            bytes, offset, Math.min(bytes.length, offset + MultimodalInference.CHUNK_BYTES)));
+                    if (appended != MultimodalInference.Status.OK) {
+                        return onStatus(appended);
+                    }
+                }
+                var messages = List.of(
+                        new MultimodalInference.Message(MultimodalInference.Role.SYSTEM,
+                                List.of(new MultimodalInference.Part(system, null))),
+                        new MultimodalInference.Message(MultimodalInference.Role.USER, List.of(
+                                new MultimodalInference.Part(user, null),
+                                new MultimodalInference.Part(null, upload.media()))));
+                var result = inference.infer(new MultimodalInference.Request(
+                        CALL_TYPE, messages, null, true, expectedFingerprint));
+                if (result.status() == MultimodalInference.Status.MEDIA_UNAVAILABLE && attempt == 0) {
+                    continue;
+                }
+                if (result.status() != MultimodalInference.Status.OK) {
+                    return onStatus(result.status());
+                }
+                return SmartTagResult.parse(result.text());
+            } finally {
+                try {
+                    inference.close(upload.media());
+                } catch (ServiceAccessException failure) {
+                    // 提供者已撤回时句柄随之失效，关闭失败不掩盖推理结果。
+                    if (failure.reason() != ServiceAccessException.Reason.UNAVAILABLE) {
+                        throw failure;
+                    }
+                }
+            }
+        }
+        throw new SmartTagAiException(MultimodalInference.Status.MEDIA_UNAVAILABLE);
+    }
+
+    /** 状态分流：可降级的返回 null，配置变化转暂停信号，其余抛带状态的异常。 */
+    private SmartTagResult onStatus(MultimodalInference.Status status) {
+        return switch (status) {
+            case UNSUPPORTED, NOT_CONFIGURED -> null;
+            case CONFIG_CHANGED -> throw new IllegalStateException("smart-tag.config-changed");
+            default -> throw new SmartTagAiException(status);
+        };
+    }
+
+    /**
+     * 纯文本打标签。{@code bound} 非空时是批量会话的绑定客户端，
+     * 指纹非空时走 {@code chatBound} 做配置身份校验。
+     */
+    private SmartTagResult tagWithText(SmartTagInput input, AiChatClient bound, String fingerprint)
+            throws AiClientException {
+        var client = bound != null ? bound : ai;
+        if (client == null || !client.isConfigured()) {
+            throw new IllegalStateException("smart-tag.ai-unavailable");
+        }
+        var messages = messagesFor(input);
+        var result = fingerprint != null
+                ? client.chatBound(fingerprint, CALL_TYPE, messages, AiChatOptions.json())
+                : client.chat(CALL_TYPE, messages, AiChatOptions.json());
+        return SmartTagResult.parse(result);
+    }
+
+    /** 纯文本消息列表（系统提示词 + 作品文本）。 */
     static List<AiChatMessage> messagesFor(SmartTagInput input) {
         return List.of(
                 AiChatMessage.system(SmartTagPrompt.SYSTEM),
                 AiChatMessage.user(SmartTagPrompt.forWork(input)));
     }
 
-    /**
-     * 给一件作品打标签。输入只用文本：标题、简介、Pixiv 原生标签、作者。
-     * 不传图片、不改写 Pixiv 原生标签。
-     */
-    public SmartTagResult tagOne(SmartTagInput input) throws AiClientException {
-        if (!isAvailable()) {
-            throw new IllegalStateException("smart-tag.ai-unavailable");
-        }
-        // 持久任务调用方应先 beginBatch() 拿到绑定会话；这里是单次调用，沿用翻译插件的单次模式。
-        var result = ai.chat(
-                CALL_TYPE,
-                messagesFor(input),
-                AiChatOptions.json());
-        return SmartTagResult.parse(result);
-    }
-
-    /** 批量任务入口：调用方按每批写检查点，配置指纹变了就停。见 README。 */
+    /** 打标签输入：作品文本 + 可选的第一页图片（没有可用图片时为 null）。 */
     public record SmartTagInput(
             long artworkId,
             String title,
             String description,
             List<String> pixivTags,
-            String authorName) {
+            String authorName,
+            Image image) {
+
+        public SmartTagInput(long artworkId, String title, String description,
+                             List<String> pixivTags, String authorName) {
+            this(artworkId, title, description, pixivTags, authorName, null);
+        }
+
+        /** 一张待上传的图片：媒体类型（image/jpeg 等）+ 原始字节。 */
+        public record Image(String mediaType, byte[] bytes) {
+        }
     }
 
     /** 解析 AI 返回的 JSON：{"tags": [...], "summary": "...", "confidence": 0.0-1.0}。 */
@@ -92,12 +282,16 @@ public class SmartTagService {
         private static final ObjectMapper MAPPER = new ObjectMapper();
 
         static SmartTagResult parse(AiChatResult aiResult) {
-            if (aiResult == null || aiResult.content() == null || aiResult.content().isBlank()) {
+            return parse(aiResult == null ? null : aiResult.content());
+        }
+
+        static SmartTagResult parse(String content) {
+            if (content == null || content.isBlank()) {
                 throw new IllegalArgumentException("smart-tag.empty-ai-result");
             }
             final JsonNode root;
             try {
-                root = MAPPER.readTree(aiResult.content());
+                root = MAPPER.readTree(content);
             } catch (JacksonException e) {
                 throw new IllegalArgumentException("smart-tag.bad-ai-json", e);
             }

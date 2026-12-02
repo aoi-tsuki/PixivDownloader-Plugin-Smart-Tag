@@ -73,4 +73,83 @@ class SmartTagServiceTest {
                 new SmartTagService.SmartTagInput(1L, "月夜", "", List.of(), "画师A")));
         assertTrue(service.isAvailable());
     }
+
+    private static SmartTagService.SmartTagInput inputWithImage() {
+        return new SmartTagService.SmartTagInput(1L, "月夜", "", List.of("猫"), "画师A",
+                new SmartTagService.SmartTagInput.Image("image/jpeg",
+                        new byte[]{(byte) 0xFF, (byte) 0xD8, (byte) 0xFF, 1, 2, 3}));
+    }
+
+    @Test
+    void tagOneUsesMultimodalWhenImagePresent() throws AiClientException {
+        var ai = new SmartTagTestFakes.FakeAi();
+        var mm = new SmartTagTestFakes.FakeMultimodal();
+        var service = new SmartTagService(ai, new SmartTagTestFakes.FakeServices(mm));
+        var result = service.tagOne(inputWithImage());
+        assertEquals(List.of("月夜", "猫"), result.tags());
+        assertEquals(1, mm.inferCalls);
+        assertEquals(0, ai.chatCalls);
+        assertEquals(6, mm.uploadedBytes);
+        assertEquals(1, mm.closeCalls);
+        var request = mm.lastRequest;
+        assertEquals(SmartTagService.CALL_TYPE, request.callType());
+        assertTrue(request.jsonObject());
+        assertEquals("mm-fp-1", request.expectedFingerprint());
+        assertEquals(2, request.messages().size());
+        var userParts = request.messages().get(1).parts();
+        assertEquals(2, userParts.size());
+        assertTrue(userParts.get(0).text().contains("月夜"));
+        assertTrue(userParts.get(1).media() != null);
+    }
+
+    @Test
+    void tagOneFallsBackToTextWhenUnsupported() throws AiClientException {
+        var ai = new SmartTagTestFakes.FakeAi();
+        var mm = new SmartTagTestFakes.FakeMultimodal();
+        mm.inferStatus = top.sywyar.pixivdownload.multimodal.api.MultimodalInference.Status.UNSUPPORTED;
+        var service = new SmartTagService(ai, new SmartTagTestFakes.FakeServices(mm));
+        var result = service.tagOne(inputWithImage());
+        assertEquals(List.of("月夜", "猫"), result.tags());
+        assertEquals(1, mm.inferCalls);
+        assertEquals(1, ai.chatCalls);
+    }
+
+    @Test
+    void tagOneSurfacesRejectedWithoutFallback() {
+        var ai = new SmartTagTestFakes.FakeAi();
+        var mm = new SmartTagTestFakes.FakeMultimodal();
+        mm.inferStatus = top.sywyar.pixivdownload.multimodal.api.MultimodalInference.Status.REJECTED;
+        var service = new SmartTagService(ai, new SmartTagTestFakes.FakeServices(mm));
+        var err = assertThrows(SmartTagAiException.class, () -> service.tagOne(inputWithImage()));
+        assertEquals("smart-tag.ai-rejected", err.errorKey());
+        assertEquals(0, ai.chatCalls);
+        assertEquals(1, mm.closeCalls);
+    }
+
+    @Test
+    void tagOneUsesTextWhenNoImageOrProviderAbsent() throws AiClientException {
+        var ai = new SmartTagTestFakes.FakeAi();
+        var mm = new SmartTagTestFakes.FakeMultimodal();
+        var withProvider = new SmartTagService(ai, new SmartTagTestFakes.FakeServices(mm));
+        withProvider.tagOne(new SmartTagService.SmartTagInput(1L, "月夜", "", List.of(), "画师A"));
+        assertEquals(0, mm.inferCalls);
+        assertEquals(1, ai.chatCalls);
+
+        var noProvider = new SmartTagService(ai, new SmartTagTestFakes.FakeServices(null));
+        noProvider.tagOne(inputWithImage());
+        assertEquals(2, ai.chatCalls);
+    }
+
+    @Test
+    void tagOneReuploadsOnceWhenMediaUnavailable() throws AiClientException {
+        var ai = new SmartTagTestFakes.FakeAi();
+        var mm = new SmartTagTestFakes.FakeMultimodal();
+        mm.mediaUnavailableTimes = 1;
+        var service = new SmartTagService(ai, new SmartTagTestFakes.FakeServices(mm));
+        var result = service.tagOne(inputWithImage());
+        assertEquals(List.of("月夜", "猫"), result.tags());
+        assertEquals(2, mm.openCalls);
+        assertEquals(2, mm.inferCalls);
+        assertEquals(2, mm.closeCalls);
+    }
 }

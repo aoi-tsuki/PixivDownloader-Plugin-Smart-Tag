@@ -1,5 +1,6 @@
 package top.aoitsuki.pixivdownload.smarttag;
 
+import top.sywyar.pixivdownload.multimodal.api.MultimodalInference;
 import top.sywyar.pixivdownload.plugin.api.gui.GuiConfigContribution;
 import top.sywyar.pixivdownload.plugin.api.gui.GuiConfigEffect;
 import top.sywyar.pixivdownload.plugin.api.gui.GuiConfigFieldContribution;
@@ -8,6 +9,7 @@ import top.sywyar.pixivdownload.plugin.api.gui.GuiConfigGroupContribution;
 import top.sywyar.pixivdownload.plugin.api.plugin.PixivFeaturePlugin;
 import top.sywyar.pixivdownload.plugin.api.plugin.PluginKind;
 import top.sywyar.pixivdownload.plugin.api.schema.SchemaContribution;
+import top.sywyar.pixivdownload.plugin.api.service.ServiceKey;
 import top.sywyar.pixivdownload.plugin.api.web.AccessPolicy;
 import top.sywyar.pixivdownload.plugin.api.web.I18nContribution;
 import top.sywyar.pixivdownload.plugin.api.web.NavigationContribution;
@@ -21,9 +23,11 @@ import java.util.Set;
 /**
  * 智能标签插件入口。
  *
- * <p>给已下载的 Pixiv 作品打 AI 标签：只用标题、简介、Pixiv 原生标签和作者这些文本，
- * 不看图、不改原生标签。AI 能力复用翻译插件的模式：通过宿主提供的
- * {@link top.sywyar.pixivdownload.ai.AiChatClient} 调用，AI 未配置时只做标签管理，
+ * <p>给已下载的 Pixiv 作品打 AI 标签：优先结合作品第一页图片与标题、简介、
+ * Pixiv 原生标签和作者判断，没有图片能力时降级为只用文本；不改原生标签。
+ * 看图能力经契约 {@code multimodal-inference-contract} 的
+ * {@link MultimodalInference} 调用（AI 插件 1.1.0 起提供），纯文本降级走
+ * {@link top.sywyar.pixivdownload.ai.AiChatClient}；AI 未配置时只做标签管理，
  * 不报错、不自动调用。本插件不自己存模型密钥、不直接调 OpenAI。
  *
  * <p>已落地：私有库三张表（{@link SmartTagStore#schema()}）、管理端路由、导航、
@@ -32,7 +36,7 @@ import java.util.Set;
  * （{@link SmartTagPluginConfiguration}）、智能收藏夹（{@link SmartTagCollections}）
  * 及页面区块与静态资源。
  * 运行时核对（见 README）：配置类的包描述符声明方式、页面区块的 placement、
- * 静态资源 URL 前缀、ai 契约包的 serviceImports 声明。
+ * 静态资源 URL 前缀。
  */
 public class SmartTagPlugin implements PixivFeaturePlugin {
 
@@ -40,6 +44,10 @@ public class SmartTagPlugin implements PixivFeaturePlugin {
 
     /** i18n namespace，同时是 GUI 配置字段的默认 namespace。 */
     public static final String I18N_NAMESPACE = "smart-tag";
+
+    /** 多模态推理契约的服务导入键（契约包 id 与类型均由契约 API 给出）。 */
+    public static final ServiceKey<MultimodalInference> MULTIMODAL_KEY =
+            new ServiceKey<>(MultimodalInference.CONTRACT_ID, MultimodalInference.class);
 
     @Override
     public String id() {
@@ -69,6 +77,11 @@ public class SmartTagPlugin implements PixivFeaturePlugin {
     @Override
     public PluginKind kind() {
         return PluginKind.FEATURE;
+    }
+
+    @Override
+    public List<ServiceKey<?>> serviceImports() {
+        return List.of(MULTIMODAL_KEY);
     }
 
     @Override

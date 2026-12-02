@@ -18,4 +18,11 @@ class SmartTagPromptTest {
         assertTrue(prompt.contains("猫"));
         assertTrue(prompt.contains("画师A"));
     }
+
+    @Test
+    void imageSystemPromptMentionsPicture() {
+        assertTrue(SmartTagPrompt.SYSTEM_IMAGE.contains("图片"));
+        assertTrue(SmartTagPrompt.SYSTEM_IMAGE.contains("JSON"));
+        assertTrue(SmartTagPrompt.SYSTEM.contains("JSON"));
+    }
 }

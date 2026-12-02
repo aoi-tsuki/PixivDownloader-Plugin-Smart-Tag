@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.2.0] - 2026-12-02
+
+- 看图打标签：经多模态推理契约 `multimodal-inference-contract`（AI 插件 1.1.0
+  起提供）把作品第一页图片 + 标题 / 简介 / Pixiv 原生标签 / 作者一起发给模型；
+  图片取宿主 `WorkAssetService` 的第一页缩略图（最长边 1024），多页只看第一页。
+- 降级路径：提供者缺席、AI 未配置、作品没有可用图片或提供者返回
+  `UNSUPPORTED` 时走纯文本 `AiChatClient`（0.1.0 行为）；`REJECTED` 等明确
+  失败按状态报错、不自动重试；`MEDIA_UNAVAILABLE` 重新上传一次。
+- 批量任务指纹：多模态用 `capabilities().fingerprint()` +
+  `expectedFingerprint`，配置变了暂停（`CONFIG_CHANGED`）；纯文本仍用
+  `bind()` + `configurationFingerprint()`。
+- 依赖声明修正：`plugin.dependencies=multimodal-inference-contract@>=1.0,ai?@1.0`
+  （0.1.0 的 `ai?@2.0` 按“同主版本”规则永远匹配不到 AI 插件 1.x）；
+  风险信号新增 `FILE_READ`（读缩略图字节）。
+- 契约 API 编译依赖：`lib/pixivdownload-multimodal-inference-api.jar` 取自官方
+  契约插件包 1.0.0（来源与 SHA-256 见 pom 注释），provided 等价参与编译，
+  不打进插件包。
+- 测试 51 个全过（新增多模态调用 / 降级 / 状态分流 / 批量指纹 / 缩略图装配）。
+
 ## [0.1.0] - 未发布
 
 - 作者 aoi-tsuki；包名改为

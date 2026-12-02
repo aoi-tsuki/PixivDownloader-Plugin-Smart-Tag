@@ -53,4 +53,48 @@ class SmartTagBatchSessionTest {
         ai.bindSupported = false;
         assertThrows(IllegalStateException.class, () -> new SmartTagService(ai).beginBatch());
     }
+
+    private static SmartTagService.SmartTagInput inputWithImage() {
+        return new SmartTagService.SmartTagInput(1L, "月夜", "", List.of("猫"), "画师A",
+                new SmartTagService.SmartTagInput.Image("image/png",
+                        new byte[]{(byte) 0x89, 'P', 'N', 'G'}));
+    }
+
+    @Test
+    void multimodalSessionUsesCapabilitiesFingerprint() throws Exception {
+        var ai = new SmartTagTestFakes.FakeAi();
+        var mm = new SmartTagTestFakes.FakeMultimodal();
+        var service = new SmartTagService(ai, new SmartTagTestFakes.FakeServices(mm));
+        var session = service.beginBatch();
+        assertEquals("mm-fp-1", session.fingerprint());
+        assertFalse(session.isStale());
+        var result = session.tagOne(inputWithImage());
+        assertEquals(List.of("月夜", "猫"), result.tags());
+        assertEquals("mm-fp-1", mm.lastRequest.expectedFingerprint());
+        assertEquals(0, ai.chatBoundCalls);
+    }
+
+    @Test
+    void multimodalSessionPausesWhenFingerprintChanged() throws Exception {
+        var ai = new SmartTagTestFakes.FakeAi();
+        var mm = new SmartTagTestFakes.FakeMultimodal();
+        var service = new SmartTagService(ai, new SmartTagTestFakes.FakeServices(mm));
+        var session = service.beginBatch();
+        mm.fingerprint = "mm-fp-2";
+        assertTrue(session.isStale());
+        assertThrows(IllegalStateException.class, () -> session.tagOne(inputWithImage()));
+        assertEquals(0, mm.inferCalls);
+    }
+
+    @Test
+    void multimodalSessionFallsBackToTextWithoutImage() throws Exception {
+        var ai = new SmartTagTestFakes.FakeAi();
+        var mm = new SmartTagTestFakes.FakeMultimodal();
+        var service = new SmartTagService(ai, new SmartTagTestFakes.FakeServices(mm));
+        var session = service.beginBatch();
+        var result = session.tagOne(input());
+        assertEquals(List.of("月夜", "猫"), result.tags());
+        assertEquals(0, mm.inferCalls);
+        assertEquals(1, ai.chatCalls);
+    }
 }

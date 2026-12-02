@@ -1,18 +1,29 @@
 package top.aoitsuki.pixivdownload.smarttag;
 
-/** 打标签用的提示词（文本 only）。 */
+/** 打标签用的提示词：看图版与纯文本版共用同一套 JSON 输出约定。 */
 public final class SmartTagPrompt {
 
     private SmartTagPrompt() {
     }
 
-    public static final String SYSTEM = """
-            你是 Pixiv 作品的标签助手。只根据给出的标题、简介、Pixiv 原生标签和作者来判断，
-            不要编造画面里没有的信息，不要输出色情或违规内容。
+    private static final String OUTPUT_RULES = """
             只返回一个 JSON 对象：{"tags": ["标签1", "标签2"], "summary": "一句话简介", "confidence": 0.0-1.0}。
             标签 3-8 个，中文为主，保留人名 / 专有名词原文；不要重复 Pixiv 原生标签的原样照抄，
             要补的是“主题、氛围、画风、用途”这类原生标签没覆盖的维度。
             """;
+
+    /** 看图打标签：图片是作品第一页，文本只作辅助。 */
+    public static final String SYSTEM_IMAGE = """
+            你是 Pixiv 作品的标签助手。附带的图片是作品第一页，请主要根据画面内容判断，
+            标题、简介、Pixiv 原生标签和作者只作辅助；画面与文本不一致时以画面为准。
+            不要编造画面里没有的信息，不要输出色情或违规内容。
+            """ + OUTPUT_RULES;
+
+    /** 纯文本打标签：没有图片可用时的降级路径。 */
+    public static final String SYSTEM = """
+            你是 Pixiv 作品的标签助手。只根据给出的标题、简介、Pixiv 原生标签和作者来判断，
+            不要编造画面里没有的信息，不要输出色情或违规内容。
+            """ + OUTPUT_RULES;
 
     public static String forWork(SmartTagService.SmartTagInput input) {
         return """
