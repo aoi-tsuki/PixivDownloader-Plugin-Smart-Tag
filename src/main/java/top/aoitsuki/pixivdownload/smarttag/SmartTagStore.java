@@ -29,7 +29,8 @@ import java.util.Objects;
  *   <li>{@code smart_tags}：标签词表（id、归一化名称、显示名、创建时间）。</li>
  *   <li>{@code artwork_smart_tags}：作品与标签关系（artwork_id、tag_id、来源 ai/manual、
  *       置信度、模型配置指纹、一句话简介、创建时间）。配置指纹变了，旧标签标为“待复核”，不静默覆盖。</li>
- *   <li>{@code smart_tag_jobs}：批量任务检查点（job_id、已处理游标、配置指纹、状态、失败原因）。</li>
+ *   <li>{@code smart_tag_jobs}：批量任务检查点（job_id、原始作品列表、覆盖选项、
+ *       下一件下标、已处理游标、配置指纹、状态、失败原因），重启后可凭检查点恢复原任务。</li>
  * </ul>
  *
  * <p>注意：本类只负责“存 / 取标签与检查点”。AI 调用在 {@link SmartTagService}，
@@ -80,7 +81,11 @@ public final class SmartTagStore {
                 new ColumnSpec("fingerprint", "TEXT", false, null, 0),
                 new ColumnSpec("status", "TEXT", true, null, 0),
                 new ColumnSpec("error", "TEXT", false, null, 0),
-                new ColumnSpec("updated_at", "BIGINT", true, null, 0)),
+                new ColumnSpec("updated_at", "BIGINT", true, null, 0),
+                // 恢复原任务所需的完整状态：原始作品列表（逗号分隔）、覆盖选项、下一件下标。
+                new ColumnSpec("artwork_ids", "TEXT", false, null, 0),
+                new ColumnSpec("overwrite_existing", "INTEGER", false, null, 0),
+                new ColumnSpec("next_index", "INTEGER", false, null, 0)),
                 List.of());
         return new SchemaContribution(List.of(tags, artworkTags, jobs), List.of(), List.of());
     }
@@ -94,9 +99,16 @@ public final class SmartTagStore {
                              double confidence, String fingerprint) {
     }
 
-    /** 批量任务检查点。 */
+    /**
+     * 批量任务检查点：除进度外还保存原始作品列表与覆盖选项，
+     * 进程重启后可凭 {@code nextIndex} 从未处理的那件继续恢复原任务。
+     */
     public record SmartTagJob(String jobId, long cursorArtworkId, String fingerprint,
-                              String status, String error, long updatedAt) {
+                              String status, String error, long updatedAt,
+                              List<Long> artworkIds, boolean overwrite, int nextIndex) {
+        public SmartTagJob {
+            artworkIds = artworkIds == null ? List.of() : List.copyOf(artworkIds);
+        }
     }
 
     /** 标签归一化：去空白、按小写去重（中文不受影响），与解析侧保持一致。 */
@@ -165,27 +177,50 @@ public final class SmartTagStore {
     public void saveResult(long artworkId, SmartTagService.SmartTagResult result,
                            String source, String fingerprint) throws SQLException {
         Objects.requireNonNull(result, "result");
-        long now = System.currentTimeMillis();
         db.transaction(session -> {
-            for (var tag : result.tags()) {
-                var normalized = normalize(tag);
-                if (normalized.isEmpty()) {
-                    continue;
-                }
-                long tagId = ensureTag(session, normalized, tag.strip());
-                var values = new LinkedHashMap<String, Object>();
-                values.put("artwork_id", artworkId);
-                values.put("tag_id", tagId);
-                values.put("source", source);
-                values.put("confidence", result.confidence());
-                values.put("fingerprint", fingerprint);
-                values.put("summary", result.summary());
-                values.put("created_at", now);
-                session.insert(ARTWORK_TAGS_TABLE, values,
-                        DatabaseSession.Conflict.ignore("artwork_id", "tag_id"));
-            }
+            insertResult(session, artworkId, result, source, fingerprint);
             return null;
         });
+    }
+
+    /**
+     * 覆盖打标签：在同一事务里先删旧的 AI 标签关系、再写入新结果。
+     * 人工标签（{@link #SOURCE_MANUAL}）不在覆盖范围内，完整保留；
+     * 写入中途失败时整笔事务回滚，旧 AI 标签也不会丢。
+     */
+    public void replaceAiResult(long artworkId, SmartTagService.SmartTagResult result,
+                                String fingerprint) throws SQLException {
+        Objects.requireNonNull(result, "result");
+        db.transaction(session -> {
+            session.delete(ARTWORK_TAGS_TABLE, Expression.call(Expression.Operator.AND,
+                    eq("artwork_id", ARTWORK_TAGS_TABLE, artworkId),
+                    eq("source", ARTWORK_TAGS_TABLE, SOURCE_AI)));
+            insertResult(session, artworkId, result, SOURCE_AI, fingerprint);
+            return null;
+        });
+    }
+
+    private void insertResult(DatabaseSession session, long artworkId,
+                              SmartTagService.SmartTagResult result,
+                              String source, String fingerprint) throws SQLException {
+        long now = System.currentTimeMillis();
+        for (var tag : result.tags()) {
+            var normalized = normalize(tag);
+            if (normalized.isEmpty()) {
+                continue;
+            }
+            long tagId = ensureTag(session, normalized, tag.strip());
+            var values = new LinkedHashMap<String, Object>();
+            values.put("artwork_id", artworkId);
+            values.put("tag_id", tagId);
+            values.put("source", source);
+            values.put("confidence", result.confidence());
+            values.put("fingerprint", fingerprint);
+            values.put("summary", result.summary());
+            values.put("created_at", now);
+            session.insert(ARTWORK_TAGS_TABLE, values,
+                    DatabaseSession.Conflict.ignore("artwork_id", "tag_id"));
+        }
     }
 
     /** 改一个标签的显示名（不改归一化名称，不断开已有关系）。 */
@@ -223,6 +258,9 @@ public final class SmartTagStore {
             values.put("status", job.status());
             values.put("error", job.error());
             values.put("updated_at", job.updatedAt());
+            values.put("artwork_ids", joinIds(job.artworkIds()));
+            values.put("overwrite_existing", job.overwrite() ? 1 : 0);
+            values.put("next_index", job.nextIndex());
             session.insert(JOBS_TABLE, values, DatabaseSession.Conflict.error());
             return null;
         });
@@ -236,7 +274,10 @@ public final class SmartTagStore {
                         "fingerprint", col("fingerprint", JOBS_TABLE),
                         "status", col("status", JOBS_TABLE),
                         "error", col("error", JOBS_TABLE),
-                        "updated_at", col("updated_at", JOBS_TABLE)),
+                        "updated_at", col("updated_at", JOBS_TABLE),
+                        "artwork_ids", col("artwork_ids", JOBS_TABLE),
+                        "overwrite_existing", col("overwrite_existing", JOBS_TABLE),
+                        "next_index", col("next_index", JOBS_TABLE)),
                 eq("job_id", JOBS_TABLE, jobId),
                 List.of(), List.of(), 1, 0)));
         if (rows.isEmpty()) {
@@ -245,7 +286,35 @@ public final class SmartTagStore {
         var row = rows.get(0);
         return new SmartTagJob(stringValue(row, "job_id"), longValue(row, "cursor_artwork_id"),
                 stringValue(row, "fingerprint"), stringValue(row, "status"),
-                stringValue(row, "error"), longValue(row, "updated_at"));
+                stringValue(row, "error"), longValue(row, "updated_at"),
+                parseIds(stringValue(row, "artwork_ids")),
+                longValue(row, "overwrite_existing") != 0,
+                (int) longValue(row, "next_index"));
+    }
+
+    private static String joinIds(List<Long> ids) {
+        var sb = new StringBuilder();
+        for (long id : ids) {
+            if (!sb.isEmpty()) {
+                sb.append(',');
+            }
+            sb.append(id);
+        }
+        return sb.toString();
+    }
+
+    private static List<Long> parseIds(String text) {
+        if (text == null || text.isBlank()) {
+            return List.of();
+        }
+        var out = new ArrayList<Long>();
+        for (var part : text.split(",")) {
+            var trimmed = part.strip();
+            if (!trimmed.isEmpty()) {
+                out.add(Long.parseLong(trimmed));
+            }
+        }
+        return List.copyOf(out);
     }
 
     private long ensureTag(DatabaseSession session, String normalized, String display)

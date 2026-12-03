@@ -2,7 +2,10 @@
 
 作者：aoi-tsuki。给已下载的 Pixiv 作品打智能标签、写一句话简介，再按标签做智能收藏夹。
 
-许可证：MIT（见根目录 `LICENSE`，版权人 aoi-tsuki，2026 年）。
+许可证：本插件自身代码为 MIT（见根目录 `LICENSE`，版权人 aoi-tsuki，2026 年）。
+`lib/` 下的官方多模态契约 API JAR 是上游代码，适用 AGPLv3 + PixivDownloader
+Plugin Linking Exception，许可全文与精确源码链接见 `THIRD-PARTY-NOTICES.md`
+与 `licenses/`。
 
 ## 这个插件做什么
 
@@ -37,7 +40,7 @@
 
 ## 本地开发
 
-2026-12-02 本机编译 + 单测已跑通（51 个测试全过）；完整 `mvn clean verify` 以候选 CI 为准。构建用 Temurin JDK 25 + Maven 3.8.7（解压包在 `~/workspace/.tools/`；仓库自带 Maven Wrapper，`./mvnw` 锁定 Maven 3.8.7）。
+2026-12-03 本机编译 + 单测已跑通（60 个测试全过）；完整 `mvn clean verify` 以候选 CI 为准。构建用 Temurin JDK 25 + Maven 3.8.7（解压包在 `~/workspace/.tools/`；仓库自带 Maven Wrapper，`./mvnw` 锁定 Maven 3.8.7）。
 
 ```sh
 # JDK 25 + Maven 3.8.7（或直接用仓库的 Wrapper）
@@ -69,7 +72,7 @@
 ## 当前状态（2026-12-03，0.1.0）
 
 - 看图打标签：经多模态推理契约把第一页图片 + 文本发给模型，
-  无图片能力时降级纯文本；51 个测试全过（本机编译 + 单测），完整构建以候选 CI 为准。
+  无图片能力时降级纯文本；60 个测试全过（本机编译 + 单测），完整构建以候选 CI 为准。
 - 作者 aoi-tsuki；groupId `top.aoitsuki.pixivdownload`、包名
   `top.aoitsuki.pixivdownload.smarttag`；许可证 MIT（`LICENSE` + pom
   `<licenses>`，SPDX：MIT）；`plugin.properties` 已按 SDK 2.0 文档逐项核对
@@ -81,9 +84,10 @@
     置信度校验）；`SmartTagStore` 已接 SDK 2.0 中性存储 API（`PluginDatabase`，
     三张表 `smart_tags` / `artwork_smart_tags` / `smart_tag_jobs`，见
     `SmartTagStore.schema()`），新增 `artworkIdsForTag()` 供收藏夹做集合运算。
-  - `SmartTagPlugin` 已声明私有库、路由（`/api/plugins/smart-tag/**`）、侧栏导航、
-    i18n（`smart-tag`）、GUI 配置段、页面区块（智能收藏夹）与静态资源
-    （`static/smart-tag/smart-tag-collections.js`）。
+  - `SmartTagPlugin` 已声明私有库、路由（`/api/plugins/smart-tag/**`，管理员策略）、
+    侧栏导航（`app.sidebar` + 画廊工具栏）、i18n（`smart-tag`）、GUI 配置段与
+    自有页面（`/pixiv-smart-tag.html` + `static/pixiv-smart-tag/smart-tag.js`，
+    单件 / 批量打标签、任务恢复、智能收藏夹筛选都在这一页）。
   - 管理端控制器 `SmartTagController`：查标签 / 查词表 / 单件打标签（409 防覆盖）/
     改名 / 删标签 / 清作品标签 / 启动批量任务（202 + jobId，后台单线程跑，每件写检查点）/
     查任务检查点。批量用 `SmartTagBatchSession`：多模态记 `capabilities()` 指纹、
@@ -124,15 +128,16 @@
    `new ServiceKey<>(MultimodalInference.CONTRACT_ID, MultimodalInference.class)`
    并注入 `PluginServices` 查找；契约包自动安装、提供者绑定与代理复制的实际
    行为须在宿主运行时验证（本地只用假提供者测了调用顺序与状态分流）。
-5. **页面区块的 placement**：`pageSections()` 的 placement 暂写
-   `plugins.smart-tag`（与导航 href 同名），SDK 里没有宿主页面 slot 清单；
-   slot 对不上时区块不渲染（API 不受影响），须对照宿主插件页的 slot id 核对。
-   静态资源前缀 `/plugins/smart-tag/static` 与模块 URL 同理。
+5. **自有页面**：页面与脚本按官方插件的静态资源方式声明
+   （`classpath:/static/` → `/pixiv-smart-tag.html` 精确文件、
+   `classpath:/static/pixiv-smart-tag/` → `/pixiv-smart-tag/`），导航进
+   `app.sidebar` 与画廊工具栏，页面与 API 同为管理员策略；侧栏进入后
+   实际完成一次打标签的效果须在宿主运行时验证。
 6. **chatBound 与多模态指纹的行为**：纯文本批量用 `AiChatClient` 接口的
    `bind()` / `configurationFingerprint()` / `chatBound(expectedFingerprint, …)`，
    多模态批量用 `capabilities().fingerprint()` + `expectedFingerprint`；AI 插件的
    实现是否如文档所说在指纹变化时拒绝 / 返回 `CONFIG_CHANGED`，只能在接上真实
    AI 配置后验证。
-7. **收藏夹页面的标题**：`WorkSummary` 只有作品类型 + id，前端模块目前只展示
+7. **收藏夹页面的标题**：`WorkSummary` 只有作品类型 + id，页面目前只展示
    作品 id 与已有的 AI 标签；标题要按 id 再调画廊接口，画廊详情路由须在宿主
    运行时接好。

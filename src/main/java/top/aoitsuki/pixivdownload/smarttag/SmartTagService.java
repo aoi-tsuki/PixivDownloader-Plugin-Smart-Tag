@@ -96,16 +96,36 @@ public class SmartTagService {
      * {@link IllegalStateException}，调用方应暂停任务并保留检查点。
      */
     public SmartTagBatchSession beginBatch() {
+        return beginBatch(null);
+    }
+
+    /**
+     * 恢复持久批量任务时开始会话：{@code expectedFingerprint} 是检查点里记录的
+     * 配置指纹。当前配置与它不一致（或记录了指纹但当前无可用路径）时抛
+     * {@link IllegalStateException}（{@code smart-tag.config-changed}），
+     * 调用方应暂停任务并保留检查点，等用户确认后再决定是否用新配置重跑，
+     * 不得静默用新配置继续、把结果记在旧指纹名下。
+     */
+    public SmartTagBatchSession beginBatch(String expectedFingerprint) {
         var inference = multimodal();
         if (inference != null) {
-            return SmartTagBatchSession.multimodal(this, inference.capabilities().fingerprint());
+            String fingerprint = inference.capabilities().fingerprint();
+            if (expectedFingerprint != null && !expectedFingerprint.equals(fingerprint)) {
+                throw new IllegalStateException("smart-tag.config-changed");
+            }
+            return SmartTagBatchSession.multimodal(this, fingerprint);
         }
         if (!textAvailable()) {
-            throw new IllegalStateException("smart-tag.ai-unavailable");
+            throw new IllegalStateException(expectedFingerprint != null
+                    ? "smart-tag.config-changed" : "smart-tag.ai-unavailable");
+        }
+        String fingerprint = ai.configurationFingerprint().orElse(null);
+        if (expectedFingerprint != null && !expectedFingerprint.equals(fingerprint)) {
+            throw new IllegalStateException("smart-tag.config-changed");
         }
         var bound = ai.bind()
                 .orElseThrow(() -> new IllegalStateException("smart-tag.ai-bind-unavailable"));
-        return SmartTagBatchSession.text(this, bound, ai, ai.configurationFingerprint().orElse(null));
+        return SmartTagBatchSession.text(this, bound, ai, fingerprint);
     }
 
     /** 批量会话的指纹是否已失效（配置变了或提供者撤回 = 本次任务应暂停）。 */
@@ -153,11 +173,29 @@ public class SmartTagService {
                         yield result;
                     }
                 }
-                // 本件没有可用图片或提供者不支持：同一配置下用纯文本补上。
-                yield tagWithText(input, null, null);
+                // 本件没有可用图片或提供者不支持：降级纯文本，但仍受会话指纹约束——
+                // 先确认纯文本路径的配置指纹与会话记录一致，再以 chatBound 绑定调用，
+                // 避免用已变更的配置生成结果、却记在旧指纹名下。
+                yield tagWithTextInMultimodalSession(session, input);
             }
             case TEXT -> tagWithText(input, session.boundTextClient(), session.fingerprint());
         };
+    }
+
+    /**
+     * 多模态会话内降级纯文本：纯文本客户端的配置指纹必须与会话记录的指纹一致，
+     * 且以 {@code chatBound} 做配置身份校验；指纹不一致或纯文本不可用时按配置变化
+     * 暂停（{@code smart-tag.config-changed}），不绕过检查点约束。
+     */
+    private SmartTagResult tagWithTextInMultimodalSession(SmartTagBatchSession session,
+                                                          SmartTagInput input)
+            throws AiClientException {
+        String fingerprint = session.fingerprint();
+        if (fingerprint == null || !textAvailable()
+                || !fingerprint.equals(ai.configurationFingerprint().orElse(null))) {
+            throw new IllegalStateException("smart-tag.config-changed");
+        }
+        return tagWithText(input, null, fingerprint);
     }
 
     /**

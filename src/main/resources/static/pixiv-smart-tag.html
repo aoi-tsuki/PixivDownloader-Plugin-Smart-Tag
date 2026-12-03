@@ -1,0 +1,105 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>智能标签</title>
+    <script src="/js/pixiv-i18n.js"></script>
+    <script src="/js/pixiv-theme.js"></script>
+    <script src="/js/pixiv-vue.js"></script>
+    <script src="/js/pixiv-navigation.js"></script>
+    <link rel="stylesheet" href="/css/pixiv-layout.css">
+    <link rel="stylesheet" href="/vendor/fonts/fonts.css">
+    <style>
+        .smart-tag-main { max-width: 880px; margin: 0 auto; padding: 24px 20px 48px; }
+        .smart-tag-card { border: 1px solid rgba(128,128,128,.35); border-radius: 12px;
+            padding: 18px 20px; margin-bottom: 18px; }
+        .smart-tag-card h2 { margin: 0 0 6px; font-size: 17px; }
+        .smart-tag-card p.hint { margin: 0 0 14px; opacity: .75; font-size: 13px; }
+        .smart-tag-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+        .smart-tag-row input[type="text"], .smart-tag-row textarea, .smart-tag-row select {
+            padding: 7px 10px; border-radius: 8px; border: 1px solid rgba(128,128,128,.5);
+            background: transparent; color: inherit; font: inherit; }
+        .smart-tag-row textarea { flex: 1 1 320px; min-height: 64px; }
+        .smart-tag-row button { padding: 7px 16px; border-radius: 8px; border: 0;
+            background: #0d9488; color: #fff; cursor: pointer; font: inherit; }
+        .smart-tag-row button[disabled] { opacity: .55; cursor: default; }
+        .smart-tag-status { margin-top: 12px; font-size: 14px; white-space: pre-wrap; }
+        .smart-tag-tags { margin-top: 10px; display: flex; flex-wrap: wrap; gap: 6px; }
+        .smart-tag-chip { border: 1px solid rgba(13,148,136,.6); color: inherit;
+            border-radius: 999px; padding: 2px 10px; font-size: 13px; }
+        .smart-tag-list { margin: 10px 0 0; padding-left: 20px; font-size: 14px; }
+    </style>
+</head>
+<body class="layout-flow">
+<div class="app-shell">
+    <aside class="sidebar" id="sidebar">
+        <div class="sidebar-header">
+            <span class="sidebar-brand">智能标签</span>
+        </div>
+        <div class="section-header">
+            <span class="section-title">导航</span>
+        </div>
+        <nav class="sidebar-nav" data-nav-slot="app.sidebar"
+             data-nav-link-class="nav-item" data-nav-active-class="current"
+             data-nav-icon-wrap-class="nav-icon" data-nav-label-class="nav-label"></nav>
+    </aside>
+
+    <main class="main-content">
+        <div class="smart-tag-main">
+            <h1>智能标签</h1>
+
+            <section class="smart-tag-card">
+                <h2>单件打标签</h2>
+                <p class="hint">输入已下载作品的 id，结合第一页图片与标题、简介、Pixiv 原生标签和作者生成 AI 标签；不改原生标签。</p>
+                <div class="smart-tag-row">
+                    <input type="text" id="singleId" inputmode="numeric" placeholder="作品 id">
+                    <label><input type="checkbox" id="singleOverwrite"> 覆盖已有 AI 标签</label>
+                    <button type="button" id="singleButton">打标签</button>
+                </div>
+                <div class="smart-tag-status" id="singleStatus"></div>
+                <div class="smart-tag-tags" id="singleTags"></div>
+            </section>
+
+            <section class="smart-tag-card">
+                <h2>批量打标签</h2>
+                <p class="hint">每行一个作品 id（或逗号分隔）。任务在后台逐件执行并写检查点；中断后可用任务 id 恢复。</p>
+                <div class="smart-tag-row">
+                    <textarea id="batchIds" placeholder="作品 id，每行一个"></textarea>
+                </div>
+                <div class="smart-tag-row" style="margin-top:8px">
+                    <label><input type="checkbox" id="batchOverwrite"> 覆盖已有 AI 标签</label>
+                    <button type="button" id="batchButton">开始批量任务</button>
+                </div>
+                <div class="smart-tag-row" style="margin-top:12px">
+                    <input type="text" id="jobId" placeholder="任务 id" size="38">
+                    <button type="button" id="jobQueryButton">查询进度</button>
+                    <button type="button" id="jobResumeButton">恢复任务</button>
+                </div>
+                <div class="smart-tag-status" id="batchStatus"></div>
+            </section>
+
+            <section class="smart-tag-card">
+                <h2>智能收藏夹</h2>
+                <p class="hint">按 AI 标签组合筛选已下载作品。</p>
+                <div class="smart-tag-row">
+                    <input type="text" id="filterAll" placeholder="必须同时有的标签，逗号分隔">
+                    <input type="text" id="filterAny" placeholder="任意一个即可的标签，逗号分隔">
+                    <input type="text" id="filterNot" placeholder="排除的标签，逗号分隔">
+                    <input type="text" id="filterAuthor" placeholder="作者名，逗号分隔">
+                    <select id="filterAi">
+                        <option value="any">AI：不限</option>
+                        <option value="yes">AI：仅 AI 生成</option>
+                        <option value="no">AI：仅非 AI</option>
+                    </select>
+                    <button type="button" id="filterButton">筛选</button>
+                </div>
+                <div class="smart-tag-status" id="filterStatus"></div>
+                <ul class="smart-tag-list" id="filterList"></ul>
+            </section>
+        </div>
+    </main>
+</div>
+<script src="/pixiv-smart-tag/smart-tag.js"></script>
+</body>
+</html>

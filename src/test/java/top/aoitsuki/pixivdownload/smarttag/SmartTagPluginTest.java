@@ -28,25 +28,29 @@ class SmartTagPluginTest {
 
     @Test
     void routesI18nAndNavigationAreDeclared() {
-        assertEquals("/api/plugins/smart-tag/**", plugin.routes().get(0).pathPattern());
+        var patterns = plugin.routes().stream().map(r -> r.pathPattern()).toList();
+        assertEquals(java.util.List.of("/api/plugins/smart-tag/**",
+                "/pixiv-smart-tag.html", "/pixiv-smart-tag/**"), patterns);
+        assertTrue(plugin.routes().stream().allMatch(r ->
+                r.accessPolicy() == top.sywyar.pixivdownload.plugin.api.web.AccessPolicy.ADMIN));
         assertEquals("smart-tag", plugin.i18n().get(0).namespace());
         assertEquals("i18n.smart-tag", plugin.i18n().get(0).baseName());
         var nav = plugin.navigation().get(0);
         assertEquals("smart-tag", nav.id());
-        assertEquals("/plugins/smart-tag", nav.href());
-        assertTrue(nav.placements().contains("content.sidebar"));
+        assertEquals("/pixiv-smart-tag.html", nav.href());
+        assertTrue(nav.placements().contains("app.sidebar"));
+        assertEquals(top.sywyar.pixivdownload.plugin.api.web.AccessPolicy.ADMIN,
+                nav.visibleTo());
     }
 
     @Test
-    void pageSectionAndStaticResourcesAreDeclared() {
-        var sections = plugin.pageSections();
-        assertEquals(1, sections.size());
-        assertEquals("smart-tag-collections", sections.get(0).id());
-        assertEquals("/plugins/smart-tag/static/smart-tag-collections.js",
-                sections.get(0).moduleUrl());
+    void ownPageStaticResourcesAreDeclared() {
+        assertTrue(plugin.pageSections().isEmpty());
         var resources = plugin.staticResources();
-        assertEquals(1, resources.size());
-        assertEquals("/plugins/smart-tag/static", resources.get(0).publicPathPrefix());
+        assertEquals(2, resources.size());
+        assertEquals("/pixiv-smart-tag.html", resources.get(0).publicPathPrefix());
+        assertTrue(resources.get(0).exactFile());
+        assertEquals("/pixiv-smart-tag/", resources.get(1).publicPathPrefix());
     }
 
     @Test

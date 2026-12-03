@@ -59,7 +59,8 @@ public class SmartTagPluginConfiguration {
         return new SmartTagCollections(store, works.getIfAvailable());
     }
 
-    @Bean
+    // destroyMethod：插件卸载 / 热重载关闭子上下文时停掉批量执行器，不留旧线程。
+    @Bean(destroyMethod = "shutdown")
     public SmartTagController smartTagController(SmartTagService service, SmartTagStore store,
                                                 ObjectProvider<WorkMetadataRepository> metadata,
                                                 ObjectProvider<WorkAssetService> assets) {

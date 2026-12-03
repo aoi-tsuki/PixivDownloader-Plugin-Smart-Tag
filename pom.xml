@@ -69,7 +69,10 @@
          包 SHA-256 fcbda425d19fe8224ffb10fe6667d26c5675df8aa4717222eb19b6181e151911
          （与官方 manifest 一致）；本 JAR 的 SHA-256 为
          1323d2cbfbf29f12ca5c543d98cfbdbc363de1854562d850dc7433370961b5ce，
-         与包内 plugin.properties 的 pixiv.contract-sha256 一致。 -->
+         与包内 plugin.properties 的 pixiv.contract-sha256 一致。
+         这份上游 API JAR 适用 AGPLv3 + PixivDownloader Plugin Linking Exception，
+         许可全文与精确源码链接见 THIRD-PARTY-NOTICES.md 与 licenses/；
+         本插件自身代码为 MIT（根目录 LICENSE）。 -->
     <dependency>
       <groupId>top.sywyar.pixivdownload</groupId>
       <artifactId>pixivdownload-multimodal-inference-api</artifactId>

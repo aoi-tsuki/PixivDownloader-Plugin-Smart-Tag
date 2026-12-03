@@ -13,7 +13,7 @@ import top.sywyar.pixivdownload.plugin.api.service.ServiceKey;
 import top.sywyar.pixivdownload.plugin.api.web.AccessPolicy;
 import top.sywyar.pixivdownload.plugin.api.web.I18nContribution;
 import top.sywyar.pixivdownload.plugin.api.web.NavigationContribution;
-import top.sywyar.pixivdownload.plugin.api.web.PageSectionContribution;
+import top.sywyar.pixivdownload.plugin.api.web.NavigationPlacements;
 import top.sywyar.pixivdownload.plugin.api.web.StaticResourceContribution;
 import top.sywyar.pixivdownload.plugin.api.web.WebRouteContribution;
 
@@ -34,9 +34,8 @@ import java.util.Set;
  * i18n namespace、GUI 配置段（开关、批量大小、是否覆盖已有标签、每件作品最多标签数）、
  * 管理端控制器（{@link SmartTagController}）、宿主子上下文装配
  * （{@link SmartTagPluginConfiguration}）、智能收藏夹（{@link SmartTagCollections}）
- * 及页面区块与静态资源。
- * 运行时核对（见 README）：配置类的包描述符声明方式、页面区块的 placement、
- * 静态资源 URL 前缀。
+ * 及自有页面 {@code /pixiv-smart-tag.html}（单件 / 批量打标签、任务恢复、
+ * 智能收藏夹筛选都在这一页完成）。
  */
 public class SmartTagPlugin implements PixivFeaturePlugin {
 
@@ -91,8 +90,11 @@ public class SmartTagPlugin implements PixivFeaturePlugin {
 
     @Override
     public List<WebRouteContribution> routes() {
-        // 管理端 API：/api/plugins/smart-tag/**，控制器由宿主 Spring 子上下文提供。
-        return List.of(WebRouteContribution.gui("/api/plugins/smart-tag/**"));
+        // 管理端 API + 自有页面，均为管理员策略：页面从侧栏进入后同源调用 API。
+        return List.of(
+                WebRouteContribution.admin("/api/plugins/smart-tag/**"),
+                WebRouteContribution.admin("/pixiv-smart-tag.html"),
+                WebRouteContribution.admin("/pixiv-smart-tag/**"));
     }
 
     @Override
@@ -101,42 +103,23 @@ public class SmartTagPlugin implements PixivFeaturePlugin {
     }
 
     /**
-     * 智能收藏夹的页面区块：挂在插件页（{@code /plugins/smart-tag}）的 slot 上，
-     * 内容由自有前端模块渲染（见 {@link #staticResources()}）。
-     *
-     * <p>注意：{@code placement} 取的是宿主插件页声明的 slot id，SDK jar 里没有
-     * 宿主页面 slot 的清单，这里先按导航 href 的同名 slot 猜成
-     * {@code plugins.smart-tag}，须在宿主运行时核对；slot 对不上时区块不渲染，
-     * 但不影响管理端 API 与收藏夹查询端点。
-     */
-    @Override
-    public List<PageSectionContribution> pageSections() {
-        return List.of(new PageSectionContribution(
-                "smart-tag-collections",
-                "plugins.smart-tag",
-                I18N_NAMESPACE, "section.collections.title",
-                null,
-                "/plugins/smart-tag", "tag",
-                I18N_NAMESPACE, "nav.smart-tag",
-                "/plugins/smart-tag/static/smart-tag-collections.js",
-                AccessPolicy.GUI, 10));
-    }
-
-    /**
-     * 前端模块的静态资源：jar 里的 {@code static/smart-tag/} 映射到
-     * {@code /plugins/smart-tag/static}。URL 前缀的拼法须在宿主运行时核对。
+     * 自有页面的静态资源：{@code static/pixiv-smart-tag.html} 映射到
+     * {@code /pixiv-smart-tag.html}，页面脚本在 {@code /pixiv-smart-tag/} 下。
      */
     @Override
     public List<StaticResourceContribution> staticResources() {
-        return List.of(new StaticResourceContribution(
-                "static/smart-tag/", "/plugins/smart-tag/static", false));
+        return List.of(
+                new StaticResourceContribution("classpath:/static/", "/pixiv-smart-tag.html", true),
+                new StaticResourceContribution("classpath:/static/pixiv-smart-tag/", "/pixiv-smart-tag/"));
     }
 
     @Override
     public List<NavigationContribution> navigation() {
         return List.of(new NavigationContribution(ID,
-                Set.of("content.sidebar"), I18N_NAMESPACE, "nav.smart-tag",
-                "/plugins/smart-tag", "tag", AccessPolicy.GUI, 100));
+                Set.of(NavigationPlacements.APP_SIDEBAR,
+                        NavigationPlacements.GALLERY_SIDEBAR_TOOLS),
+                I18N_NAMESPACE, "nav.smart-tag",
+                "/pixiv-smart-tag.html", "tag", AccessPolicy.ADMIN, 100));
     }
 
     @Override

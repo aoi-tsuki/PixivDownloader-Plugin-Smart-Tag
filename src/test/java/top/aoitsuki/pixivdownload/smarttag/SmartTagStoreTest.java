@@ -28,6 +28,9 @@ class SmartTagStoreTest {
     private static final class FakeSession implements DatabaseSession {
         final Deque<List<Map<String, Object>>> queryResults = new ArrayDeque<>();
         final List<String> inserts = new ArrayList<>();
+        final List<Expression> deleteWheres = new ArrayList<>();
+        final List<Map<String, Object>> insertedValues = new ArrayList<>();
+        String failOnInsertTable;
         long nextId = 100L;
 
         @Override
@@ -36,8 +39,13 @@ class SmartTagStoreTest {
         }
 
         @Override
-        public int insert(String table, Map<String, Object> values, Conflict conflict) {
+        public int insert(String table, Map<String, Object> values, Conflict conflict)
+                throws SQLException {
+            if (table.equals(failOnInsertTable)) {
+                throw new SQLException("injected insert failure");
+            }
             inserts.add(table);
+            insertedValues.add(values);
             return 1;
         }
 
@@ -54,6 +62,7 @@ class SmartTagStoreTest {
 
         @Override
         public int delete(String table, Expression where) {
+            deleteWheres.add(where);
             return 1;
         }
 
@@ -108,6 +117,7 @@ class SmartTagStoreTest {
 
     private static final class FakeDatabase implements PluginDatabase {
         final FakeSession session = new FakeSession();
+        int transactions;
 
         @Override
         public <T> T read(DatabaseSession.Work<T> work) throws SQLException {
@@ -116,6 +126,7 @@ class SmartTagStoreTest {
 
         @Override
         public <T> T transaction(DatabaseSession.Work<T> work) throws SQLException {
+            transactions++;
             return work.run(session);
         }
 
@@ -174,14 +185,68 @@ class SmartTagStoreTest {
     @Test
     void loadJobMapsRow() throws SQLException {
         var db = new FakeDatabase();
-        db.session.queryResults.add(List.of(Map.of(
-                "job_id", "job-1", "cursor_artwork_id", 99L, "fingerprint", "fp-1",
-                "status", "running", "error", "", "updated_at", 20L)));
+        var row = new java.util.HashMap<String, Object>();
+        row.put("job_id", "job-1");
+        row.put("cursor_artwork_id", 99L);
+        row.put("fingerprint", "fp-1");
+        row.put("status", "paused");
+        row.put("error", "smart-tag.config-changed");
+        row.put("updated_at", 20L);
+        row.put("artwork_ids", "11,22,33");
+        row.put("overwrite_existing", 1L);
+        row.put("next_index", 2L);
+        db.session.queryResults.add(List.of(row));
         var store = new SmartTagStore(db);
         var job = store.loadJob("job-1");
         assertEquals(99L, job.cursorArtworkId());
-        assertEquals("running", job.status());
+        assertEquals("paused", job.status());
+        assertEquals(List.of(11L, 22L, 33L), job.artworkIds());
+        assertTrue(job.overwrite());
+        assertEquals(2, job.nextIndex());
         assertTrue(store.listTags().isEmpty());
+    }
+
+    @Test
+    void replaceAiResultDeletesOnlyAiTagsInSameTransaction() throws SQLException {
+        var db = new FakeDatabase();
+        var store = new SmartTagStore(db);
+        var result = new SmartTagService.SmartTagResult(List.of("新标签"), "简介", 0.8);
+        store.replaceAiResult(42L, result, "fp-1");
+        // 删除与写入在同一笔事务里完成。
+        assertEquals(1, db.transactions);
+        assertEquals(1, db.session.deleteWheres.size());
+        var where = (Expression.Call) db.session.deleteWheres.get(0);
+        assertEquals(Expression.Operator.AND, where.operator());
+        var sourceEq = (Expression.Call) where.arguments().get(1);
+        var sourceColumn = (Expression.Column) sourceEq.arguments().get(0);
+        assertTrue("source".equals(sourceColumn.name()) || "source".equals(sourceColumn.table()));
+        assertEquals("ai", ((Expression.Value) sourceEq.arguments().get(1)).value());
+        assertTrue(db.session.inserts.contains("artwork_smart_tags"));
+    }
+
+    @Test
+    void replaceAiResultPropagatesWriteFailureForRollback() {
+        var db = new FakeDatabase();
+        db.session.failOnInsertTable = "artwork_smart_tags";
+        var store = new SmartTagStore(db);
+        var result = new SmartTagService.SmartTagResult(List.of("新标签"), "简介", 0.8);
+        // 写入失败向上抛，宿主事务回滚后旧 AI 标签完整保留（删除不单独提交）。
+        org.junit.jupiter.api.Assertions.assertThrows(SQLException.class,
+                () -> store.replaceAiResult(42L, result, "fp-1"));
+        assertEquals(1, db.transactions);
+    }
+
+    @Test
+    void saveJobCheckpointPersistsResumableState() throws SQLException {
+        var db = new FakeDatabase();
+        var store = new SmartTagStore(db);
+        store.saveJobCheckpoint(new SmartTagStore.SmartTagJob("job-9", 22L, "fp-1",
+                "paused", "smart-tag.config-changed", 40L,
+                List.of(11L, 22L, 33L), true, 2));
+        var values = db.session.insertedValues.get(db.session.insertedValues.size() - 1);
+        assertEquals("11,22,33", values.get("artwork_ids"));
+        assertEquals(1, values.get("overwrite_existing"));
+        assertEquals(2, values.get("next_index"));
     }
 
     @Test

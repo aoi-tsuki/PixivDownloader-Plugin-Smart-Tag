@@ -40,7 +40,10 @@ final class SmartTagTestFakes {
     static final class FakeSession implements DatabaseSession {
         final Deque<List<Map<String, Object>>> queryResults = new ArrayDeque<>();
         final List<String> inserts = new ArrayList<>();
+        final List<Map<String, Object>> insertedValues = new ArrayList<>();
         final List<String> deletes = new ArrayList<>();
+        final List<Expression> deleteWheres = new ArrayList<>();
+        String failOnInsertTable;
         int updateResult = 1;
         long nextId = 100L;
 
@@ -50,8 +53,13 @@ final class SmartTagTestFakes {
         }
 
         @Override
-        public int insert(String table, Map<String, Object> values, Conflict conflict) {
+        public int insert(String table, Map<String, Object> values, Conflict conflict)
+                throws SQLException {
+            if (table.equals(failOnInsertTable)) {
+                throw new SQLException("injected insert failure");
+            }
             inserts.add(table);
+            insertedValues.add(values);
             return 1;
         }
 
@@ -69,6 +77,7 @@ final class SmartTagTestFakes {
         @Override
         public int delete(String table, Expression where) {
             deletes.add(table);
+            deleteWheres.add(where);
             return 1;
         }
 
@@ -123,6 +132,7 @@ final class SmartTagTestFakes {
 
     static final class FakeDatabase implements PluginDatabase {
         final FakeSession session = new FakeSession();
+        int transactions;
 
         @Override
         public <T> T read(DatabaseSession.Work<T> work) throws SQLException {
@@ -131,6 +141,7 @@ final class SmartTagTestFakes {
 
         @Override
         public <T> T transaction(DatabaseSession.Work<T> work) throws SQLException {
+            transactions++;
             return work.run(session);
         }
 
@@ -174,6 +185,15 @@ final class SmartTagTestFakes {
         public AiChatResult chat(String callType, List<AiChatMessage> messages,
                                  AiChatOptions options) throws AiClientException {
             chatCalls++;
+            return new AiChatResult(json, "stop", null, null, null);
+        }
+
+        @Override
+        public AiChatResult chatBound(String expectedFingerprint, String callType,
+                                      List<AiChatMessage> messages,
+                                      AiChatOptions options) throws AiClientException {
+            lastChatBoundFingerprint = expectedFingerprint;
+            chatBoundCalls++;
             return new AiChatResult(json, "stop", null, null, null);
         }
 
