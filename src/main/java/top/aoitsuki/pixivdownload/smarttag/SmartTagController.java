@@ -128,6 +128,13 @@ public class SmartTagController implements DisposableBean {
         }
     }
 
+    private void requireNotStopping() {
+        if (stopping) {
+            throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE,
+                    "smart-tag.plugin-stopping");
+        }
+    }
+
     private boolean effectiveOverwrite(Boolean requested) {
         return requested != null ? requested : properties.snapshot().overwriteExisting();
     }
@@ -241,6 +248,7 @@ public class SmartTagController implements DisposableBean {
     @PostMapping("/jobs")
     public JobAccepted startJob(@RequestBody StartJobRequest request) {
         requireEnabled();
+        requireNotStopping();
         if (request == null || request.artworkIds() == null || request.artworkIds().isEmpty()) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "smart-tag.empty-job");
         }
@@ -269,6 +277,7 @@ public class SmartTagController implements DisposableBean {
     @PostMapping("/jobs/{jobId}/resume")
     public JobAccepted resumeJob(@PathVariable("jobId") String jobId) {
         requireEnabled();
+        requireNotStopping();
         var existing = loadJobOr404(jobId);
         requireResumable(existing);
         // 原子取得执行权：并发恢复只有一个能入队，其余直接报 running，
@@ -281,7 +290,17 @@ public class SmartTagController implements DisposableBean {
             var job = loadJobOr404(jobId);
             requireResumable(job);
             checkpointErrors.remove(jobId);
-            enqueue(job, job.fingerprint());
+            // 先把 running 落库再入队：恢复返回后立刻查询（哪怕首件推理
+            // 还没完成）也应看到正在执行，而不是旧的 paused 让页面停轮询。
+            var running = new SmartTagStore.SmartTagJob(job.jobId(), job.cursorArtworkId(),
+                    job.fingerprint(), "running", null, System.currentTimeMillis(),
+                    job.artworkIds(), job.overwrite(), job.nextIndex());
+            try {
+                store.saveJobCheckpoint(running);
+            } catch (SQLException e) {
+                throw unavailable(e);
+            }
+            enqueue(running, running.fingerprint());
         } catch (RuntimeException e) {
             runningJobs.remove(jobId);
             throw e;
@@ -319,6 +338,14 @@ public class SmartTagController implements DisposableBean {
                 throw new ResponseStatusException(HttpStatus.NOT_FOUND, "smart-tag.job-not-found");
             }
             String checkpointError = checkpointErrors.get(jobId);
+            if (checkpointError == null && runningJobs.contains(jobId)
+                    && !"done".equals(job.status()) && !"running".equals(job.status())) {
+                // 本进程已受理并在执行 / 排队，但库里还留着恢复前的状态：
+                // 查询应反映正在执行，页面才不会停轮询。
+                return new SmartTagStore.SmartTagJob(job.jobId(), job.cursorArtworkId(),
+                        job.fingerprint(), "running", null, job.updatedAt(),
+                        job.artworkIds(), job.overwrite(), job.nextIndex());
+            }
             if (checkpointError != null && "running".equals(job.status())) {
                 // 检查点写失败后任务已停止推进，但库里仍是旧 running；
                 // 查询时报告真实终态与原因，可凭 resume 从旧检查点重试。
@@ -341,11 +368,30 @@ public class SmartTagController implements DisposableBean {
     /** 入队执行（调用方须已取得该 job 的执行权）。 */
     private void enqueue(SmartTagStore.SmartTagJob job, String expectedFingerprint) {
         try {
-            jobs.execute(() -> runJob(job, expectedFingerprint));
+            jobs.execute(new JobTask(job, expectedFingerprint));
         } catch (RejectedExecutionException e) {
             runningJobs.remove(job.jobId());
             checkpoint(job, job.nextIndex(), job.fingerprint(), "paused",
                     "smart-tag.plugin-stopping", job.cursorArtworkId());
+        }
+    }
+
+    /**
+     * 排队中的批量任务。停止时 {@code shutdownNow()} 返回从未开始的任务，
+     * 凭它把已受理未执行的任务落为可恢复状态，而不是丢弃后仍显示 running。
+     */
+    private final class JobTask implements Runnable {
+        private final SmartTagStore.SmartTagJob job;
+        private final String expectedFingerprint;
+
+        private JobTask(SmartTagStore.SmartTagJob job, String expectedFingerprint) {
+            this.job = job;
+            this.expectedFingerprint = expectedFingerprint;
+        }
+
+        @Override
+        public void run() {
+            runJob(job, expectedFingerprint);
         }
     }
 
@@ -390,15 +436,19 @@ public class SmartTagController implements DisposableBean {
                     }
                     var input = toInput(artworkId);
                     var result = session.tagOne(input);
-                    if (overwrite) {
-                        store.replaceAiResult(artworkId, result, fingerprint);
-                    } else {
-                        store.saveResult(artworkId, result, SmartTagStore.SOURCE_AI, fingerprint);
-                    }
                     cursor = artworkId;
-                    if (!checkpoint(job, index + 1, fingerprint, "running", null, cursor)) {
-                        // 检查点写不进去就停止推进：继续跑只会让进度与库里
-                        // 的检查点越差越远，恢复时重复调用模型。
+                    // 结果与推进后的进度同事务提交：进度写失败时结果一并
+                    // 回滚，不会出现新标签已提交、检查点还停在这一件，
+                    // 恢复后重复调用模型（覆盖模式下尤其如此）。
+                    var progress = new SmartTagStore.SmartTagJob(jobId, cursor,
+                            fingerprint, "running", null, System.currentTimeMillis(),
+                            artworkIds, overwrite, index + 1);
+                    try {
+                        store.commitBatchResult(artworkId, result, overwrite,
+                                fingerprint, progress);
+                        checkpointErrors.remove(jobId);
+                    } catch (SQLException e) {
+                        checkpointErrors.put(jobId, "smart-tag.checkpoint-failed");
                         return;
                     }
                 } catch (ResponseStatusException e) {
@@ -462,7 +512,19 @@ public class SmartTagController implements DisposableBean {
 
     public void shutdown() {
         stopping = true;
-        jobs.shutdownNow();
+        // shutdownNow 返回已受理但从未开始的排队任务：逐个落为 paused
+        // 并保留原进度，重载后可查到正确状态并凭 resume 继续；正在执行
+        // 的任务在下一件开始前自行落 paused。
+        for (var pending : jobs.shutdownNow()) {
+            if (pending instanceof JobTask task) {
+                checkpoint(task.job, task.job.nextIndex(),
+                        task.expectedFingerprint != null
+                                ? task.expectedFingerprint : task.job.fingerprint(),
+                        "paused", "smart-tag.plugin-stopping",
+                        task.job.cursorArtworkId());
+                runningJobs.remove(task.job.jobId());
+            }
+        }
         try {
             jobs.awaitTermination(5, TimeUnit.SECONDS);
         } catch (InterruptedException e) {

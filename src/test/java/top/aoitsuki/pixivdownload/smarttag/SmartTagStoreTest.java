@@ -332,4 +332,22 @@ class SmartTagStoreTest {
         assertThrows(SQLException.class, store::listTags);
         assertThrows(SQLException.class, () -> store.loadJob("job-1"));
     }
+
+    @Test
+    void commitBatchResultWritesResultAndCheckpointInOneTransaction() throws Exception {
+        var db = new FakeDatabase();
+        var store = new SmartTagStore(db);
+        var result = new SmartTagService.SmartTagResult(
+                List.of("月夜", "猫"), "月夜下的猫", 0.9);
+        var checkpoint = new SmartTagStore.SmartTagJob("job-1", 42L, "fp-1",
+                "running", null, 100L, List.of(42L, 43L), true, 1);
+        store.commitBatchResult(42L, result, true, "fp-1", checkpoint);
+        // 结果关系行与进度检查点在同一个事务里提交，只开一次事务。
+        assertEquals(1, db.transactions);
+        assertTrue(db.session.inserts.contains("artwork_smart_tags"));
+        assertTrue(db.session.inserts.contains("smart_tag_jobs"));
+        var jobValues = db.session.insertedValues.stream()
+                .filter(v -> v.containsKey("job_id")).findFirst().orElseThrow();
+        assertEquals(1, jobValues.get("next_index"));
+    }
 }

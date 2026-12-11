@@ -232,10 +232,36 @@ public final class SmartTagStore {
                                 String fingerprint) throws SQLException {
         Objects.requireNonNull(result, "result");
         transaction(session -> {
-            session.delete(ARTWORK_TAGS_TABLE, Expression.call(Expression.Operator.AND,
-                    eq("artwork_id", ARTWORK_TAGS_TABLE, artworkId),
-                    eq("source", ARTWORK_TAGS_TABLE, SOURCE_AI)));
+            deleteAiRelations(session, artworkId);
             insertResult(session, artworkId, result, SOURCE_AI, fingerprint);
+            return null;
+        });
+    }
+
+    private void deleteAiRelations(DatabaseSession session, long artworkId)
+            throws SQLException {
+        session.delete(ARTWORK_TAGS_TABLE, Expression.call(Expression.Operator.AND,
+                eq("artwork_id", ARTWORK_TAGS_TABLE, artworkId),
+                eq("source", ARTWORK_TAGS_TABLE, SOURCE_AI)));
+    }
+
+    /**
+     * 批量任务一件作品的结果与对应进度检查点在同一事务里提交：要么新标签
+     * 与推进后的 nextIndex 一起落库，要么一起回滚。分开写时若进度写入失败，
+     * 新标签已提交而检查点还停在这一件，恢复后会重复调用模型（计费模型
+     * 可能重复收费）；同事务则不存在这种不一致状态。
+     */
+    public void commitBatchResult(long artworkId, SmartTagService.SmartTagResult result,
+                                  boolean overwrite, String fingerprint,
+                                  SmartTagJob checkpoint) throws SQLException {
+        Objects.requireNonNull(result, "result");
+        Objects.requireNonNull(checkpoint, "checkpoint");
+        transaction(session -> {
+            if (overwrite) {
+                deleteAiRelations(session, artworkId);
+            }
+            insertResult(session, artworkId, result, SOURCE_AI, fingerprint);
+            insertCheckpoint(session, checkpoint);
             return null;
         });
     }
@@ -290,20 +316,25 @@ public final class SmartTagStore {
     public void saveJobCheckpoint(SmartTagJob job) throws SQLException {
         Objects.requireNonNull(job, "job");
         transaction(session -> {
-            session.delete(JOBS_TABLE, eq("job_id", JOBS_TABLE, job.jobId()));
-            var values = new LinkedHashMap<String, Object>();
-            values.put("job_id", job.jobId());
-            values.put("cursor_artwork_id", job.cursorArtworkId());
-            values.put("fingerprint", job.fingerprint());
-            values.put("status", job.status());
-            values.put("error", job.error());
-            values.put("updated_at", job.updatedAt());
-            values.put("artwork_ids", joinIds(job.artworkIds()));
-            values.put("overwrite_existing", job.overwrite() ? 1 : 0);
-            values.put("next_index", job.nextIndex());
-            session.insert(JOBS_TABLE, values, DatabaseSession.Conflict.error());
+            insertCheckpoint(session, job);
             return null;
         });
+    }
+
+    private void insertCheckpoint(DatabaseSession session, SmartTagJob job)
+            throws SQLException {
+        session.delete(JOBS_TABLE, eq("job_id", JOBS_TABLE, job.jobId()));
+        var values = new LinkedHashMap<String, Object>();
+        values.put("job_id", job.jobId());
+        values.put("cursor_artwork_id", job.cursorArtworkId());
+        values.put("fingerprint", job.fingerprint());
+        values.put("status", job.status());
+        values.put("error", job.error());
+        values.put("updated_at", job.updatedAt());
+        values.put("artwork_ids", joinIds(job.artworkIds()));
+        values.put("overwrite_existing", job.overwrite() ? 1 : 0);
+        values.put("next_index", job.nextIndex());
+        session.insert(JOBS_TABLE, values, DatabaseSession.Conflict.error());
     }
 
     /** 读批量任务检查点，没有返回 null（调用方当作新任务）。 */

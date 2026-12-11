@@ -313,29 +313,89 @@ class SmartTagControllerTest {
 
     @Test
     void checkpointWriteFailureStopsJobAndIsQueryable() throws Exception {
+        // 覆盖模式：结果与进度同事务提交。进度写入失败时整笔回滚，
+        // 不会出现新标签已提交、nextIndex 还停在这一件导致恢复重复调模型。
         var db = new SmartTagTestFakes.FakeDatabase();
         var ai = new SmartTagTestFakes.FakeAi();
+        ai.entered = new java.util.concurrent.CountDownLatch(1);
+        ai.release = new java.util.concurrent.CountDownLatch(1);
         var meta = new SmartTagTestFakes.FakeMetadata();
         meta.put(42L, "月夜", "画师A");
         meta.put(43L, "海", "画师A");
         var row = jobRow("job-ckpt", "42,43", 0L);
+        row.put("overwrite_existing", 1L);
         db.session.queryResults.add(List.of(row));
         db.session.queryResults.add(List.of(row));
-        db.session.failOnInsertTable = "smart_tag_jobs";
         var c = controller(db, ai, meta);
         c.resumeJob("job-ckpt");
-        // 第一件打完后检查点写失败：停止推进，第二件不再调用模型。
-        for (int i = 0; i < 50 && ai.chatBoundCalls == 0; i++) {
-            Thread.sleep(100);
-        }
+        assertTrue(ai.entered.await(5, java.util.concurrent.TimeUnit.SECONDS));
+        int transactionsBeforeCommit = db.transactions;
+        db.session.failOnInsertTable = "smart_tag_jobs";
+        ai.release.countDown();
+        // 第一件提交失败后停止推进，第二件不再调用模型。
         Thread.sleep(2000);
         assertEquals(1, ai.chatBoundCalls);
+        // 结果与进度只用了一个事务（分开写会是两个）。
+        assertEquals(transactionsBeforeCommit + 1, db.transactions);
         var runningRow = jobRow("job-ckpt", "42,43", 0L);
         runningRow.put("status", "running");
+        runningRow.put("overwrite_existing", 1L);
         db.session.queryResults.add(List.of(runningRow));
         var status = c.jobStatus("job-ckpt");
         assertEquals("failed", status.status());
         assertEquals("smart-tag.checkpoint-failed", status.error());
+    }
+
+    @Test
+    void resumeStatusIsRunningWhileFirstItemInFlight() throws Exception {
+        var db = new SmartTagTestFakes.FakeDatabase();
+        var ai = new SmartTagTestFakes.FakeAi();
+        ai.entered = new java.util.concurrent.CountDownLatch(1);
+        ai.release = new java.util.concurrent.CountDownLatch(1);
+        var meta = new SmartTagTestFakes.FakeMetadata();
+        meta.put(42L, "月夜", "画师A");
+        var row = jobRow("job-live", "42", 0L);
+        db.session.queryResults.add(List.of(row));
+        db.session.queryResults.add(List.of(row));
+        var c = controller(db, ai, meta);
+        var accepted = c.resumeJob("job-live");
+        assertEquals("running", accepted.status());
+        // 首件推理尚未完成时查询：库里若还是旧 paused，页面会停轮询。
+        assertTrue(ai.entered.await(5, java.util.concurrent.TimeUnit.SECONDS));
+        db.session.queryResults.add(List.of(row));
+        assertEquals("running", c.jobStatus("job-live").status());
+        ai.release.countDown();
+        assertTrue(awaitJobStatus(db, "done"));
+    }
+
+    @Test
+    void shutdownSavesQueuedJobAsPaused() throws Exception {
+        var db = new SmartTagTestFakes.FakeDatabase();
+        var ai = new SmartTagTestFakes.FakeAi();
+        ai.entered = new java.util.concurrent.CountDownLatch(1);
+        ai.release = new java.util.concurrent.CountDownLatch(1);
+        var meta = new SmartTagTestFakes.FakeMetadata();
+        meta.put(42L, "月夜", "画师A");
+        meta.put(43L, "海", "画师A");
+        var c = controller(db, ai, meta);
+        c.startJob(new SmartTagController.StartJobRequest(List.of(42L), false));
+        assertTrue(ai.entered.await(5, java.util.concurrent.TimeUnit.SECONDS));
+        // 第一项占用线程，第二项已受理排队、从未开始。
+        var queued = c.startJob(new SmartTagController.StartJobRequest(List.of(43L), false));
+        c.shutdown();
+        assertTrue(c.executorTerminated());
+        // 排队任务被保存为可恢复状态：paused + 原进度，而不是仍显示 running。
+        Map<String, Object> queuedCheckpoint = null;
+        for (var values : db.session.insertedValues) {
+            if (queued.jobId().equals(values.get("job_id"))) {
+                queuedCheckpoint = values;
+            }
+        }
+        assertTrue(queuedCheckpoint != null);
+        assertEquals("paused", queuedCheckpoint.get("status"));
+        assertEquals("smart-tag.plugin-stopping", queuedCheckpoint.get("error"));
+        assertEquals(0, queuedCheckpoint.get("next_index"));
+        assertEquals("43", queuedCheckpoint.get("artwork_ids"));
     }
 
     @Test
