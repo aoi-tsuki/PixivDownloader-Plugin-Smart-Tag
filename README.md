@@ -45,7 +45,7 @@ Plugin Linking Exception，许可全文与精确源码链接见 `THIRD-PARTY-NOT
 
 ## 本地开发
 
-2026-12-11 本机编译 + 单测已跑通（73 个测试全过）；完整 `mvn clean verify` 以候选 CI 为准。构建用 Temurin JDK 25 + Maven 3.8.7（解压包在 `~/workspace/.tools/`；仓库自带 Maven Wrapper，`./mvnw` 锁定 Maven 3.8.7）。
+2026-12-12 本机编译 + 单测已跑通（76 个测试全过）；完整 `mvn clean verify` 以候选 CI 为准。构建用 Temurin JDK 25 + Maven 3.8.7（解压包在 `~/workspace/.tools/`；仓库自带 Maven Wrapper，`./mvnw` 锁定 Maven 3.8.7）。
 
 ```sh
 # JDK 25 + Maven 3.8.7（或直接用仓库的 Wrapper）
@@ -74,10 +74,10 @@ Plugin Linking Exception，许可全文与精确源码链接见 `THIRD-PARTY-NOT
 
 未核对的点：官方模板的离线复现具体做法、`source-candidate.json` 里 `artifactPath` 的取值（本文件取真实产物路径 `target/pixivdownload-plugin-smart-tag-0.1.0.jar`；测试夹具里是 `target/plugin.jar`，模板工程可能把产物重命名为 `plugin.jar`）、以及投稿向导的 SDK 解析器是否还校验其他字段。推送后先在 GitHub 上看候选 CI 是否跑通；投稿向导若报候选不符，以官方模板为准改。
 
-## 当前状态（2026-12-11，0.1.0）
+## 当前状态（2026-12-12，0.1.0）
 
 - 看图打标签：经多模态推理契约把第一页图片 + 文本发给模型，
-  无图片能力时降级纯文本；73 个测试全过（本机编译 + 单测），完整构建以候选 CI 为准。
+  无图片能力时降级纯文本；76 个测试全过（本机编译 + 单测），完整构建以候选 CI 为准。
 - 作者 aoi-tsuki；groupId `top.aoitsuki.pixivdownload`、包名
   `top.aoitsuki.pixivdownload.smarttag`；许可证 MIT（`LICENSE` + pom
   `<licenses>`，SPDX：MIT）；`plugin.properties` 已按 SDK 2.0 文档逐项核对

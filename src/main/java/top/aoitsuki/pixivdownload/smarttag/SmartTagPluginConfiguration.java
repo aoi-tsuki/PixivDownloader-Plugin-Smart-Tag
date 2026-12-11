@@ -1,8 +1,12 @@
 package top.aoitsuki.pixivdownload.smarttag;
 
 import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.boot.context.properties.bind.Bindable;
+import org.springframework.boot.context.properties.bind.Binder;
+import org.springframework.boot.context.properties.source.ConfigurationPropertySources;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.core.env.ConfigurableEnvironment;
 import org.springframework.core.env.Environment;
 import top.sywyar.pixivdownload.ai.AiChatClient;
 import top.sywyar.pixivdownload.core.work.query.WorkQuery;
@@ -47,24 +51,27 @@ public class SmartTagPluginConfiguration {
         return new SmartTagStore(database);
     }
 
-    /** 设置页保存的 smart-tag.* 值；缺失时用与字段默认值一致的缺省。 */
+    /**
+     * 设置页保存的 smart-tag.* 值。Bean 本身带 {@code @ConfigurationProperties}，
+     * 保存设置后宿主把新值重绑到同一实例（HOT_RELOAD）；这里先按当前
+     * Environment 绑一次初值，缺失的字段保持与设置页默认值一致的缺省。
+     */
     @Bean
-    public SmartTagSettings smartTagSettings(Environment environment) {
-        var defaults = SmartTagSettings.defaults();
-        return new SmartTagSettings(
-                environment.getProperty("smart-tag.enabled", Boolean.class, defaults.enabled()),
-                environment.getProperty("smart-tag.batch-size", Integer.class, defaults.batchSize()),
-                environment.getProperty("smart-tag.overwrite-existing", Boolean.class,
-                        defaults.overwriteExisting()),
-                environment.getProperty("smart-tag.max-tags", Integer.class, defaults.maxTags()));
+    public SmartTagProperties smartTagProperties(Environment environment) {
+        var properties = new SmartTagProperties();
+        if (environment instanceof ConfigurableEnvironment configurable) {
+            new Binder(ConfigurationPropertySources.from(configurable.getPropertySources()))
+                    .bind("smart-tag", Bindable.ofInstance(properties));
+        }
+        return properties;
     }
 
     @Bean
     public SmartTagService smartTagService(ObjectProvider<AiChatClient> aiChatClient,
                                            ObjectProvider<PluginServices> pluginServices,
-                                           SmartTagSettings settings) {
+                                           SmartTagProperties properties) {
         return new SmartTagService(aiChatClient.getIfAvailable(),
-                pluginServices.getIfAvailable(), settings);
+                pluginServices.getIfAvailable(), properties);
     }
 
     @Bean
@@ -78,9 +85,9 @@ public class SmartTagPluginConfiguration {
     public SmartTagController smartTagController(SmartTagService service, SmartTagStore store,
                                                 ObjectProvider<WorkMetadataRepository> metadata,
                                                 ObjectProvider<WorkAssetService> assets,
-                                                SmartTagSettings settings) {
+                                                SmartTagProperties properties) {
         return new SmartTagController(service, store, metadata.getIfAvailable(),
-                assets.getIfAvailable(), settings);
+                assets.getIfAvailable(), properties);
     }
 
     @Bean

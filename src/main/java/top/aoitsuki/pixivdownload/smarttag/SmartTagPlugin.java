@@ -124,8 +124,8 @@ public class SmartTagPlugin implements PixivFeaturePlugin {
 
     @Override
     public List<GuiConfigContribution> guiConfigContributions() {
-        // key 与 SmartTagPluginConfiguration 从 Environment 读的 smart-tag.* 一致；
-        // 保存后热重载，四个字段都在执行路径上（见 SmartTagSettings）。
+        // key 与 SmartTagProperties 的 @ConfigurationProperties 前缀 smart-tag 一致；
+        // 保存后宿主把新值重绑到同一 Bean（HOT_RELOAD），四个字段都在执行路径上。
         var group = new GuiConfigGroupContribution(ID, "config.group.smart-tag",
                 I18N_NAMESPACE, 10, true);
         var enabled = new GuiConfigFieldContribution("smart-tag.enabled", ID,

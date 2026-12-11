@@ -44,7 +44,7 @@ public class SmartTagService {
 
     private final AiChatClient ai;
     private final PluginServices services;
-    private final SmartTagSettings settings;
+    private final SmartTagProperties properties;
 
     public SmartTagService(AiChatClient ai, PluginServices services) {
         this(ai, services, SmartTagSettings.defaults());
@@ -52,9 +52,14 @@ public class SmartTagService {
 
     public SmartTagService(AiChatClient ai, PluginServices services,
                            SmartTagSettings settings) {
+        this(ai, services, new SmartTagProperties(settings));
+    }
+
+    public SmartTagService(AiChatClient ai, PluginServices services,
+                           SmartTagProperties properties) {
         this.ai = ai;
         this.services = services;
-        this.settings = settings;
+        this.properties = properties;
     }
 
     /** 只有纯文本客户端的构造（多模态提供者缺席时的等价形态）。 */
@@ -214,7 +219,7 @@ public class SmartTagService {
                                         String expectedFingerprint) {
         var caps = inference.capabilities();
         var image = input.image();
-        String system = SmartTagPrompt.systemImage(settings.maxTags());
+        String system = SmartTagPrompt.systemImage(properties.snapshot().maxTags());
         String user = SmartTagPrompt.forWork(input);
         if (!caps.mediaTypes().contains(image.mediaType())
                 || caps.maxMediaPerRequest() < 1
@@ -255,7 +260,7 @@ public class SmartTagService {
                 if (result.status() != MultimodalInference.Status.OK) {
                     return onStatus(result.status());
                 }
-                return SmartTagResult.parse(result.text(), settings.maxTags());
+                return SmartTagResult.parse(result.text(), properties.snapshot().maxTags());
             } finally {
                 try {
                     inference.close(upload.media());
@@ -293,13 +298,13 @@ public class SmartTagService {
         var result = fingerprint != null
                 ? client.chatBound(fingerprint, CALL_TYPE, messages, AiChatOptions.json())
                 : client.chat(CALL_TYPE, messages, AiChatOptions.json());
-        return SmartTagResult.parse(result, settings.maxTags());
+        return SmartTagResult.parse(result, properties.snapshot().maxTags());
     }
 
     /** 纯文本消息列表（系统提示词 + 作品文本）。 */
     List<AiChatMessage> messagesFor(SmartTagInput input) {
         return List.of(
-                AiChatMessage.system(SmartTagPrompt.system(settings.maxTags())),
+                AiChatMessage.system(SmartTagPrompt.system(properties.snapshot().maxTags())),
                 AiChatMessage.user(SmartTagPrompt.forWork(input)));
     }
 

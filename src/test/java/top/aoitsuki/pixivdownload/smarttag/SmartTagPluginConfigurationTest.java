@@ -72,9 +72,64 @@ class SmartTagPluginConfigurationTest {
         ctx.register(SmartTagPluginConfiguration.class);
         ctx.refresh();
         try (ctx) {
-            var settings = ctx.getBean(SmartTagSettings.class);
-            assertEquals(new SmartTagSettings(false, 5, true, 2), settings);
-            assertEquals(settings, ctx.getBean(SmartTagController.class).settings());
+            var properties = ctx.getBean(SmartTagProperties.class);
+            assertEquals(new SmartTagSettings(false, 5, true, 2), properties.snapshot());
+            assertEquals(properties.snapshot(),
+                    ctx.getBean(SmartTagController.class).settings());
+        }
+    }
+
+    @Test
+    void settingsRebindUpdatesLiveInstance() {
+        // 模拟宿主保存设置后的重绑：更新属性源，再把新值绑到子上下文里
+        // 带 @ConfigurationProperties 的 Bean（同一活动实例）。控制器与
+        // /settings 必须立刻看到新值，关掉开关后打标请求返回禁用状态。
+        var saved = new java.util.HashMap<String, Object>(java.util.Map.of(
+                "smart-tag.enabled", "true",
+                "smart-tag.max-tags", "8"));
+        var ctx = new AnnotationConfigApplicationContext();
+        ctx.getEnvironment().getPropertySources().addFirst(
+                new org.springframework.core.env.MapPropertySource("test", saved));
+        ctx.getBeanFactory().registerSingleton("pluginDatabase",
+                new SmartTagTestFakes.FakeDatabase());
+        ctx.getBeanFactory().registerSingleton("workQueryService",
+                new SmartTagTestFakes.FakeWorks());
+        ctx.getBeanFactory().registerSingleton("workMetadataRepository",
+                new SmartTagTestFakes.FakeMetadata());
+        ctx.register(SmartTagPluginConfiguration.class);
+        ctx.refresh();
+        try (ctx) {
+            var controller = ctx.getBean(SmartTagController.class);
+            assertTrue(controller.settings().enabled());
+            assertEquals(8, controller.settings().maxTags());
+
+            saved.put("smart-tag.enabled", "false");
+            saved.put("smart-tag.max-tags", "2");
+            var binder = new org.springframework.boot.context.properties.bind.Binder(
+                    org.springframework.boot.context.properties.source
+                            .ConfigurationPropertySources
+                            .from(ctx.getEnvironment().getPropertySources()));
+            var rebound = new java.util.HashSet<String>();
+            for (var bean : ctx.getBeansWithAnnotation(
+                    org.springframework.boot.context.properties
+                            .ConfigurationProperties.class).values()) {
+                binder.bind("smart-tag",
+                        org.springframework.boot.context.properties.bind.Bindable
+                                .ofInstance(bean));
+                rebound.add("smart-tag.enabled");
+                rebound.add("smart-tag.max-tags");
+            }
+            assertEquals(java.util.Set.of("smart-tag.enabled", "smart-tag.max-tags"),
+                    rebound);
+            assertFalse(controller.settings().enabled());
+            assertEquals(2, controller.settings().maxTags());
+            var err = org.junit.jupiter.api.Assertions.assertThrows(
+                    org.springframework.web.server.ResponseStatusException.class,
+                    () -> controller.tagOne(42L,
+                            new SmartTagController.TagOneRequest(null)));
+            assertEquals(org.springframework.http.HttpStatus.SERVICE_UNAVAILABLE,
+                    err.getStatusCode());
+            assertEquals("smart-tag.disabled", err.getReason());
         }
     }
 

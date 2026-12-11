@@ -36,8 +36,60 @@ final class SmartTagTestFakes {
     private SmartTagTestFakes() {
     }
 
-    /** 只实现 Store 用到的方法的假会话；query 按测试预置的队列依次返回。 */
+    /**
+     * 只实现 Store 用到的方法的假会话；query 按测试预置的队列依次返回。
+     *
+     * <p>与宿主存储层一样校验列引用：每个 {@link Expression.Column} 的
+     * table 必须是已声明的私库表、name 必须是该表的列，insert / update 的
+     * 键也必须是声明列；不合法时抛
+     * {@code IllegalArgumentException("STORAGE_OPERATION_INVALID")}。
+     * 这样列引用参数写反（column(name, table)）会在单测里直接失败，
+     * 而不是等宿主真库才暴露。
+     */
     static final class FakeSession implements DatabaseSession {
+        private static final Map<String, java.util.Set<String>> DECLARED = declaredColumns();
+
+        private static Map<String, java.util.Set<String>> declaredColumns() {
+            var declared = new HashMap<String, java.util.Set<String>>();
+            for (var table : SmartTagStore.schema().tables()) {
+                var columns = new java.util.HashSet<String>();
+                table.columns().forEach(c -> columns.add(c.name()));
+                declared.put(table.name(), columns);
+            }
+            return declared;
+        }
+
+        static void validateTable(String table) {
+            if (!DECLARED.containsKey(table)) {
+                throw new IllegalArgumentException("STORAGE_OPERATION_INVALID");
+            }
+        }
+
+        static void validateKeys(String table, java.util.Collection<String> keys) {
+            validateTable(table);
+            if (!DECLARED.get(table).containsAll(keys)) {
+                throw new IllegalArgumentException("STORAGE_OPERATION_INVALID");
+            }
+        }
+
+        static void validateExpression(Expression expression) {
+            if (expression instanceof Expression.Column column) {
+                var columns = DECLARED.get(column.table());
+                if (columns == null || !columns.contains(column.name())) {
+                    throw new IllegalArgumentException("STORAGE_OPERATION_INVALID");
+                }
+            } else if (expression instanceof Expression.Call call) {
+                call.arguments().forEach(FakeSession::validateExpression);
+            }
+        }
+
+        static void validateQuery(Query query) {
+            query.select().values().forEach(FakeSession::validateExpression);
+            if (query.where() != null) {
+                validateExpression(query.where());
+            }
+            query.orderBy().forEach(order -> validateExpression(order.expression()));
+        }
         final Deque<List<Map<String, Object>>> queryResults = new ArrayDeque<>();
         final List<String> inserts = new ArrayList<>();
         final List<Map<String, Object>> insertedValues = new ArrayList<>();
@@ -49,12 +101,14 @@ final class SmartTagTestFakes {
 
         @Override
         public List<Map<String, Object>> query(Query query) {
+            validateQuery(query);
             return queryResults.isEmpty() ? List.of() : queryResults.removeFirst();
         }
 
         @Override
         public int insert(String table, Map<String, Object> values, Conflict conflict)
                 throws SQLException {
+            validateKeys(table, values.keySet());
             if (table.equals(failOnInsertTable)) {
                 throw new SQLException("injected insert failure");
             }
@@ -65,17 +119,28 @@ final class SmartTagTestFakes {
 
         @Override
         public long insertGenerated(String table, Map<String, Object> values, String keyColumn) {
+            validateKeys(table, values.keySet());
+            validateKeys(table, List.of(keyColumn));
             inserts.add(table);
             return ++nextId;
         }
 
         @Override
         public int update(String table, Map<String, Expression> values, Expression where) {
+            validateKeys(table, values.keySet());
+            values.values().forEach(FakeSession::validateExpression);
+            if (where != null) {
+                validateExpression(where);
+            }
             return updateResult;
         }
 
         @Override
         public int delete(String table, Expression where) {
+            validateTable(table);
+            if (where != null) {
+                validateExpression(where);
+            }
             deletes.add(table);
             deleteWheres.add(where);
             return 1;

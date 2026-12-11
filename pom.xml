@@ -82,6 +82,16 @@
       <scope>system</scope>
       <systemPath>${project.basedir}/lib/pixivdownload-multimodal-inference-api.jar</systemPath>
     </dependency>
+    <!-- 设置热更新契约：宿主保存设置后把新值重绑到插件子上下文里带
+         @ConfigurationProperties 的 Bean 上，该注解与 Binder 来自
+         spring-boot（宿主运行时提供，provided 不打进插件包；版本与宿主
+         v1.15.2 的 spring-boot-starter-parent 一致）。 -->
+    <dependency>
+      <groupId>org.springframework.boot</groupId>
+      <artifactId>spring-boot</artifactId>
+      <version>4.1.2</version>
+      <scope>provided</scope>
+    </dependency>
     <dependency>
       <groupId>org.junit.jupiter</groupId>
       <artifactId>junit-jupiter</artifactId>

@@ -65,26 +65,26 @@ public final class SmartTagStore {
                 new ColumnSpec("id", "INTEGER", true, null, 1, true),
                 new ColumnSpec("normalized_name", "TEXT", true, null, 0),
                 new ColumnSpec("display_name", "TEXT", true, null, 0),
-                new ColumnSpec("created_at", "BIGINT", true, null, 0)),
+                new ColumnSpec("created_at", "INTEGER", true, null, 0)),
                 List.of(new IndexSpec(null, IndexOrigin.UNIQUE_CONSTRAINT, true,
                         List.of("normalized_name"))));
         var artworkTags = new TableSpec(ARTWORK_TAGS_TABLE, List.of(
-                new ColumnSpec("artwork_id", "BIGINT", true, null, 1),
-                new ColumnSpec("tag_id", "BIGINT", true, null, 2),
+                new ColumnSpec("artwork_id", "INTEGER", true, null, 1),
+                new ColumnSpec("tag_id", "INTEGER", true, null, 2),
                 new ColumnSpec("source", "TEXT", true, null, 0),
                 new ColumnSpec("confidence", "REAL", true, null, 0),
                 new ColumnSpec("fingerprint", "TEXT", false, null, 0),
                 new ColumnSpec("summary", "TEXT", false, null, 0),
-                new ColumnSpec("created_at", "BIGINT", true, null, 0)),
+                new ColumnSpec("created_at", "INTEGER", true, null, 0)),
                 List.of(new IndexSpec("idx_artwork_smart_tags_tag", IndexOrigin.CREATE_INDEX,
                         false, List.of("tag_id"))));
         var jobs = new TableSpec(JOBS_TABLE, List.of(
                 new ColumnSpec("job_id", "TEXT", true, null, 1),
-                new ColumnSpec("cursor_artwork_id", "BIGINT", true, null, 0),
+                new ColumnSpec("cursor_artwork_id", "INTEGER", true, null, 0),
                 new ColumnSpec("fingerprint", "TEXT", false, null, 0),
                 new ColumnSpec("status", "TEXT", true, null, 0),
                 new ColumnSpec("error", "TEXT", false, null, 0),
-                new ColumnSpec("updated_at", "BIGINT", true, null, 0),
+                new ColumnSpec("updated_at", "INTEGER", true, null, 0),
                 // 恢复原任务所需的完整状态：原始作品列表（逗号分隔）、覆盖选项、下一件下标。
                 new ColumnSpec("artwork_ids", "TEXT", false, null, 0),
                 new ColumnSpec("overwrite_existing", "INTEGER", false, null, 0),
@@ -127,7 +127,7 @@ public final class SmartTagStore {
         var out = new ArrayList<SmartTag>();
         for (int offset = 0; ; offset += PAGE_SIZE) {
             int pageOffset = offset;
-            var rows = db.read(session -> session.query(new Query(TAGS_TABLE,
+            var rows = read(session -> session.query(new Query(TAGS_TABLE,
                     Map.of("id", col("id", TAGS_TABLE),
                             "normalized_name", col("normalized_name", TAGS_TABLE),
                             "display_name", col("display_name", TAGS_TABLE),
@@ -146,7 +146,7 @@ public final class SmartTagStore {
 
     /** 按归一化名称精确取一个词条；没有返回 null。 */
     public SmartTag findTagByNormalizedName(String normalizedName) throws SQLException {
-        var rows = db.read(session -> session.query(new Query(TAGS_TABLE,
+        var rows = read(session -> session.query(new Query(TAGS_TABLE,
                 Map.of("id", col("id", TAGS_TABLE),
                         "normalized_name", col("normalized_name", TAGS_TABLE),
                         "display_name", col("display_name", TAGS_TABLE),
@@ -166,7 +166,7 @@ public final class SmartTagStore {
         var out = new ArrayList<ArtworkTag>();
         for (int offset = 0; ; offset += PAGE_SIZE) {
             int pageOffset = offset;
-            var rows = db.read(session -> session.query(new Query(ARTWORK_TAGS_TABLE,
+            var rows = read(session -> session.query(new Query(ARTWORK_TAGS_TABLE,
                     Map.of("tag_id", col("tag_id", ARTWORK_TAGS_TABLE),
                             "source", col("source", ARTWORK_TAGS_TABLE),
                             "confidence", col("confidence", ARTWORK_TAGS_TABLE),
@@ -196,7 +196,7 @@ public final class SmartTagStore {
         var seen = new java.util.LinkedHashSet<Long>();
         for (int offset = 0; ; offset += PAGE_SIZE) {
             int pageOffset = offset;
-            var rows = db.read(session -> session.query(new Query(ARTWORK_TAGS_TABLE,
+            var rows = read(session -> session.query(new Query(ARTWORK_TAGS_TABLE,
                     Map.of("artwork_id", col("artwork_id", ARTWORK_TAGS_TABLE)),
                     eq("tag_id", ARTWORK_TAGS_TABLE, tagId),
                     List.of(), List.of(orderBy("created_at", ARTWORK_TAGS_TABLE)),
@@ -217,7 +217,7 @@ public final class SmartTagStore {
     public void saveResult(long artworkId, SmartTagService.SmartTagResult result,
                            String source, String fingerprint) throws SQLException {
         Objects.requireNonNull(result, "result");
-        db.transaction(session -> {
+        transaction(session -> {
             insertResult(session, artworkId, result, source, fingerprint);
             return null;
         });
@@ -231,7 +231,7 @@ public final class SmartTagStore {
     public void replaceAiResult(long artworkId, SmartTagService.SmartTagResult result,
                                 String fingerprint) throws SQLException {
         Objects.requireNonNull(result, "result");
-        db.transaction(session -> {
+        transaction(session -> {
             session.delete(ARTWORK_TAGS_TABLE, Expression.call(Expression.Operator.AND,
                     eq("artwork_id", ARTWORK_TAGS_TABLE, artworkId),
                     eq("source", ARTWORK_TAGS_TABLE, SOURCE_AI)));
@@ -266,14 +266,14 @@ public final class SmartTagStore {
     /** 改一个标签的显示名（不改归一化名称，不断开已有关系）。 */
     public int renameTag(long tagId, String displayName) throws SQLException {
         Objects.requireNonNull(displayName, "displayName");
-        return db.transaction(session -> session.update(TAGS_TABLE,
+        return transaction(session -> session.update(TAGS_TABLE,
                 Map.of("display_name", Expression.value(displayName)),
                 eq("id", TAGS_TABLE, tagId)));
     }
 
     /** 删一个标签：先删全部关系行，再删词表行。 */
     public void deleteTag(long tagId) throws SQLException {
-        db.transaction(session -> {
+        transaction(session -> {
             session.delete(ARTWORK_TAGS_TABLE, eq("tag_id", ARTWORK_TAGS_TABLE, tagId));
             session.delete(TAGS_TABLE, eq("id", TAGS_TABLE, tagId));
             return null;
@@ -282,14 +282,14 @@ public final class SmartTagStore {
 
     /** 清掉一件作品上的全部 AI / 人工标签关系（词表保留）。 */
     public int deleteArtworkTags(long artworkId) throws SQLException {
-        return db.transaction(session -> session.delete(ARTWORK_TAGS_TABLE,
+        return transaction(session -> session.delete(ARTWORK_TAGS_TABLE,
                 eq("artwork_id", ARTWORK_TAGS_TABLE, artworkId)));
     }
 
     /** 写批量任务检查点：同一 job_id 先删后插，保证断点续跑只认最后一次。 */
     public void saveJobCheckpoint(SmartTagJob job) throws SQLException {
         Objects.requireNonNull(job, "job");
-        db.transaction(session -> {
+        transaction(session -> {
             session.delete(JOBS_TABLE, eq("job_id", JOBS_TABLE, job.jobId()));
             var values = new LinkedHashMap<String, Object>();
             values.put("job_id", job.jobId());
@@ -308,7 +308,7 @@ public final class SmartTagStore {
 
     /** 读批量任务检查点，没有返回 null（调用方当作新任务）。 */
     public SmartTagJob loadJob(String jobId) throws SQLException {
-        var rows = db.read(session -> session.query(new Query(JOBS_TABLE,
+        var rows = read(session -> session.query(new Query(JOBS_TABLE,
                 Map.of("job_id", col("job_id", JOBS_TABLE),
                         "cursor_artwork_id", col("cursor_artwork_id", JOBS_TABLE),
                         "fingerprint", col("fingerprint", JOBS_TABLE),
@@ -372,14 +372,43 @@ public final class SmartTagStore {
     }
 
     private String displayNameOf(long tagId) throws SQLException {
-        var rows = db.read(session -> session.query(new Query(TAGS_TABLE,
+        var rows = read(session -> session.query(new Query(TAGS_TABLE,
                 Map.of("display_name", col("display_name", TAGS_TABLE)),
                 eq("id", TAGS_TABLE, tagId), List.of(), List.of(), 1, 0)));
         return rows.isEmpty() ? "" : stringValue(rows.get(0), "display_name");
     }
 
     private static Expression col(String name, String table) {
-        return Expression.column(name, table);
+        // SDK 签名是 column(table, name)，与本 helper 的 (name, table) 相反。
+        return Expression.column(table, name);
+    }
+
+    /**
+     * 宿主存储层以 {@code IllegalArgumentException("STORAGE_...")} 报告操作
+     * 不合法（列引用写错、类型不符等）；统一转成 {@link SQLException}，
+     * 调用方按存储不可用处理，不误报成 AI 调用失败。
+     */
+    private <T> T read(DatabaseSession.Work<T> work) throws SQLException {
+        try {
+            return db.read(work);
+        } catch (IllegalArgumentException e) {
+            throw translateStorageError(e);
+        }
+    }
+
+    private <T> T transaction(DatabaseSession.Work<T> work) throws SQLException {
+        try {
+            return db.transaction(work);
+        } catch (IllegalArgumentException e) {
+            throw translateStorageError(e);
+        }
+    }
+
+    private static SQLException translateStorageError(IllegalArgumentException e) {
+        if (e.getMessage() != null && e.getMessage().startsWith("STORAGE_")) {
+            return new SQLException(e.getMessage(), e);
+        }
+        throw e;
     }
 
     private static Expression eq(String name, String table, Object value) {

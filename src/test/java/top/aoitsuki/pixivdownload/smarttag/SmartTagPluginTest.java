@@ -27,6 +27,23 @@ class SmartTagPluginTest {
     }
 
     @Test
+    void privateSchemaPassesHostMigrationValidation() {
+        // 宿主合并私库 schema 时用 MigrationSchema 校验，中性类型只接受
+        // INTEGER / REAL / TEXT / BLOB（BIGINT 会被 MIGRATION_SCHEMA_INVALID 拒绝）。
+        var tables = plugin.privateSchema().get(0).tables();
+        for (var table : tables) {
+            for (var column : table.columns()) {
+                assertTrue(java.util.Set.of("INTEGER", "REAL", "TEXT", "BLOB")
+                                .contains(column.type()),
+                        table.name() + "." + column.name() + " = " + column.type());
+            }
+        }
+        var merged = new top.sywyar.pixivdownload.plugin.api.database.migration
+                .MigrationSchema(1, tables, java.util.List.of(), java.util.List.of());
+        assertEquals(3, merged.tables().size());
+    }
+
+    @Test
     void routesI18nAndNavigationAreDeclared() {
         var patterns = plugin.routes().stream().map(r -> r.pathPattern()).toList();
         assertEquals(java.util.List.of("/api/plugins/smart-tag/**",

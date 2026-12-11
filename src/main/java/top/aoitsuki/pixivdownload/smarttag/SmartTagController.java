@@ -91,7 +91,7 @@ public class SmartTagController implements DisposableBean {
      * running 状态，查询时用这里的原因覆盖成 failed，避免一直显示 running。
      */
     private final Map<String, String> checkpointErrors = new ConcurrentHashMap<>();
-    private final SmartTagSettings settings;
+    private final SmartTagProperties properties;
     private volatile boolean stopping;
 
     public SmartTagController(SmartTagService service, SmartTagStore store,
@@ -102,28 +102,34 @@ public class SmartTagController implements DisposableBean {
     public SmartTagController(SmartTagService service, SmartTagStore store,
                               WorkMetadataRepository metadata, WorkAssetService assets,
                               SmartTagSettings settings) {
+        this(service, store, metadata, assets, new SmartTagProperties(settings));
+    }
+
+    public SmartTagController(SmartTagService service, SmartTagStore store,
+                              WorkMetadataRepository metadata, WorkAssetService assets,
+                              SmartTagProperties properties) {
         this.service = service;
         this.store = store;
         this.metadata = metadata;
         this.assets = assets;
-        this.settings = settings;
+        this.properties = properties;
     }
 
-    /** 当前生效的设置（页面打开时据此初始化覆盖勾选框）。 */
+    /** 当前生效的设置（页面打开时据此初始化覆盖勾选框；现读，热更新后即新值）。 */
     @GetMapping("/settings")
     public SmartTagSettings settings() {
-        return settings;
+        return properties.snapshot();
     }
 
     private void requireEnabled() {
-        if (!settings.enabled()) {
+        if (!properties.snapshot().enabled()) {
             throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE,
                     "smart-tag.disabled");
         }
     }
 
     private boolean effectiveOverwrite(Boolean requested) {
-        return requested != null ? requested : settings.overwriteExisting();
+        return requested != null ? requested : properties.snapshot().overwriteExisting();
     }
 
     /** 列出一件作品上的 AI / 人工标签。 */
@@ -239,7 +245,7 @@ public class SmartTagController implements DisposableBean {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "smart-tag.empty-job");
         }
         var ids = List.copyOf(new LinkedHashSet<>(request.artworkIds()));
-        if (ids.size() > settings.batchSize()) {
+        if (ids.size() > properties.snapshot().batchSize()) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST,
                     "smart-tag.batch-too-large");
         }

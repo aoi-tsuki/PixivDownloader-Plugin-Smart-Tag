@@ -1,8 +1,9 @@
 package top.aoitsuki.pixivdownload.smarttag;
 
 /**
- * 智能标签的运行设置（设置页字段 {@code smart-tag.*} 的保存值，宿主热重载时
- * 重新装配）。四个字段都接在执行路径上：
+ * 智能标签运行设置的一份不可变快照，由 {@link SmartTagProperties#snapshot()}
+ * 在每次操作时现读生成（设置页保存后宿主把新值重绑到那个可变 Bean 上，
+ * 快照随之更新）。四个字段都接在执行路径上：
  * <ul>
  *   <li>{@code enabled}：关闭时单件 / 批量打标签与任务恢复返回 503，
  *       标签查询、改名、删除与智能收藏夹不受影响。</li>

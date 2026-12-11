@@ -16,6 +16,7 @@ import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -35,12 +36,15 @@ class SmartTagStoreTest {
 
         @Override
         public List<Map<String, Object>> query(Query query) {
+            // 与宿主一样校验列引用，参数写反会在这里直接失败。
+            SmartTagTestFakes.FakeSession.validateQuery(query);
             return queryResults.isEmpty() ? List.of() : queryResults.removeFirst();
         }
 
         @Override
         public int insert(String table, Map<String, Object> values, Conflict conflict)
                 throws SQLException {
+            SmartTagTestFakes.FakeSession.validateKeys(table, values.keySet());
             if (table.equals(failOnInsertTable)) {
                 throw new SQLException("injected insert failure");
             }
@@ -51,17 +55,28 @@ class SmartTagStoreTest {
 
         @Override
         public long insertGenerated(String table, Map<String, Object> values, String keyColumn) {
+            SmartTagTestFakes.FakeSession.validateKeys(table, values.keySet());
+            SmartTagTestFakes.FakeSession.validateKeys(table, List.of(keyColumn));
             inserts.add(table);
             return ++nextId;
         }
 
         @Override
         public int update(String table, Map<String, Expression> values, Expression where) {
+            SmartTagTestFakes.FakeSession.validateKeys(table, values.keySet());
+            values.values().forEach(SmartTagTestFakes.FakeSession::validateExpression);
+            if (where != null) {
+                SmartTagTestFakes.FakeSession.validateExpression(where);
+            }
             return 1;
         }
 
         @Override
         public int delete(String table, Expression where) {
+            SmartTagTestFakes.FakeSession.validateTable(table);
+            if (where != null) {
+                SmartTagTestFakes.FakeSession.validateExpression(where);
+            }
             deleteWheres.add(where);
             return 1;
         }
@@ -286,5 +301,35 @@ class SmartTagStoreTest {
         assertEquals("cat", SmartTagStore.normalize("  Cat "));
         assertEquals("猫", SmartTagStore.normalize("猫"));
         assertEquals("", SmartTagStore.normalize("   "));
+    }
+
+    @Test
+    void storageOperationErrorsBecomeSqlException() {
+        // 宿主存储层以 IllegalArgumentException("STORAGE_...") 报告操作不合法；
+        // Store 应转成 SQLException，控制器按存储不可用处理而非 AI 失败。
+        var failing = new PluginDatabase() {
+            @Override
+            public <T> T read(DatabaseSession.Work<T> work) {
+                throw new IllegalArgumentException("STORAGE_OPERATION_INVALID");
+            }
+
+            @Override
+            public <T> T transaction(DatabaseSession.Work<T> work) {
+                throw new IllegalArgumentException("STORAGE_OPERATION_INVALID");
+            }
+
+            @Override
+            public String databaseId() {
+                return "failing";
+            }
+
+            @Override
+            public boolean available() {
+                return true;
+            }
+        };
+        var store = new SmartTagStore(failing);
+        assertThrows(SQLException.class, store::listTags);
+        assertThrows(SQLException.class, () -> store.loadJob("job-1"));
     }
 }
