@@ -29,6 +29,16 @@
     });
   }
 
+  // —— 按设置初始化：覆盖勾选框取设置页的默认值 ——
+  request("/api/plugins/smart-tag/settings")
+    .then(function (settings) {
+      if (settings && typeof settings.overwriteExisting === "boolean") {
+        $("singleOverwrite").checked = settings.overwriteExisting;
+        $("batchOverwrite").checked = settings.overwriteExisting;
+      }
+    })
+    .catch(function () { /* 取不到设置时保持页面默认（不覆盖） */ });
+
   // —— 单件打标签 ——
   var singleButton = $("singleButton");
   singleButton.addEventListener("click", function () {

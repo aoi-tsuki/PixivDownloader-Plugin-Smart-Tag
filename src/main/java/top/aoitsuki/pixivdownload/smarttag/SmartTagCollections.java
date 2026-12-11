@@ -134,17 +134,19 @@ public final class SmartTagCollections {
                 filter.page(), filter.size(), totalPages);
     }
 
-    /** 把 AI 标签名解析成 include / exclude 两个作品 id 集。 */
+    /**
+     * 把 AI 标签名解析成 include / exclude 两个作品 id 集。
+     * {@code all}（必须有）逐个求交；{@code any}（任一）先独立求并，
+     * 再与必须组求交——只有任一组标签、没有必须组标签的作品不算命中。
+     * 标签按归一化名称精确查词条，不扫词表前若干条。
+     */
     private SmartTagMatch resolveSmartTagMatch(SmartCollectionFilter filter) throws SQLException {
         if (!filter.hasSmartTagFilter()) {
             return new SmartTagMatch(null, Set.of());
         }
-        Map<String, Long> byNormalized = store.listTags().stream()
-                .collect(Collectors.toMap(SmartTagStore.SmartTag::normalizedName,
-                        SmartTagStore.SmartTag::id, (a, b) -> a));
         Set<Long> include = null;
         for (String name : filter.allTags()) {
-            Long tagId = byNormalized.get(SmartTagStore.normalize(name));
+            Long tagId = tagIdOf(name);
             if (tagId == null) {
                 return new SmartTagMatch(Set.of(), Set.of());
             }
@@ -154,26 +156,33 @@ public final class SmartTagCollections {
                 return new SmartTagMatch(Set.of(), Set.of());
             }
         }
-        for (String name : filter.anyTags()) {
-            Long tagId = byNormalized.get(SmartTagStore.normalize(name));
-            if (tagId == null) {
-                continue;
+        if (!filter.anyTags().isEmpty()) {
+            Set<Long> any = new HashSet<>();
+            for (String name : filter.anyTags()) {
+                Long tagId = tagIdOf(name);
+                if (tagId != null) {
+                    any.addAll(store.artworkIdsForTag(tagId));
+                }
             }
-            var ids = new HashSet<>(store.artworkIdsForTag(tagId));
-            include = include == null ? ids : union(include, ids);
-        }
-        if (!filter.anyTags().isEmpty() && include == null) {
-            return new SmartTagMatch(Set.of(), Set.of());
+            include = include == null ? any : intersect(include, any);
+            if (include.isEmpty()) {
+                return new SmartTagMatch(Set.of(), Set.of());
+            }
         }
         Set<Long> exclude = new HashSet<>();
         for (String name : filter.notTags()) {
-            Long tagId = byNormalized.get(SmartTagStore.normalize(name));
-            if (tagId == null) {
-                continue;
+            Long tagId = tagIdOf(name);
+            if (tagId != null) {
+                exclude.addAll(store.artworkIdsForTag(tagId));
             }
-            exclude.addAll(store.artworkIdsForTag(tagId));
         }
         return new SmartTagMatch(include, exclude);
+    }
+
+    /** 按归一化名称精确取词条 id；词表里没有返回 null。 */
+    private Long tagIdOf(String name) throws SQLException {
+        var tag = store.findTagByNormalizedName(SmartTagStore.normalize(name));
+        return tag == null ? null : tag.id();
     }
 
     /** 作者名解析成 id（画廊 authors() 按名精确匹配，忽略大小写）；无作者条件返回 null。 */

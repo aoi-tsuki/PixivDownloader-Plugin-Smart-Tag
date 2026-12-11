@@ -21,8 +21,10 @@ class SmartTagPromptTest {
 
     @Test
     void imageSystemPromptMentionsPicture() {
-        assertTrue(SmartTagPrompt.SYSTEM_IMAGE.contains("图片"));
-        assertTrue(SmartTagPrompt.SYSTEM_IMAGE.contains("JSON"));
-        assertTrue(SmartTagPrompt.SYSTEM.contains("JSON"));
+        assertTrue(SmartTagPrompt.systemImage(8).contains("图片"));
+        assertTrue(SmartTagPrompt.systemImage(8).contains("JSON"));
+        assertTrue(SmartTagPrompt.system(8).contains("JSON"));
+        // max-tags 设置进提示词：设为 2 时只要求 2 个以内。
+        assertTrue(SmartTagPrompt.system(2).contains("标签 2-2 个"));
     }
 }

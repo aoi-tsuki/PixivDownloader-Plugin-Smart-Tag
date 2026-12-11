@@ -239,6 +239,7 @@ class SmartTagControllerTest {
         row.put("overwrite_existing", 0L);
         row.put("next_index", 1L);
         db.session.queryResults.add(List.of(row));
+        db.session.queryResults.add(List.of(row));
         var c = controller(db, new SmartTagTestFakes.FakeAi(), meta);
         var accepted = c.resumeJob("job-resume");
         assertEquals("running", accepted.status());
@@ -261,12 +262,150 @@ class SmartTagControllerTest {
         row.put("overwrite_existing", 0L);
         row.put("next_index", 0L);
         db.session.queryResults.add(List.of(row));
+        db.session.queryResults.add(List.of(row));
         var c = controller(db, new SmartTagTestFakes.FakeAi(),
                 new SmartTagTestFakes.FakeMetadata());
         c.resumeJob("job-stale");
         assertTrue(awaitJobStatus(db, "paused"));
         assertEquals("smart-tag.config-changed", lastJobValue(db, "error"));
         assertEquals("fp-old", lastJobValue(db, "fingerprint"));
+    }
+
+    private static java.util.HashMap<String, Object> jobRow(String jobId, String ids,
+                                                            long nextIndex) {
+        var row = new java.util.HashMap<String, Object>();
+        row.put("job_id", jobId);
+        row.put("cursor_artwork_id", 0L);
+        row.put("fingerprint", "fp-1");
+        row.put("status", "paused");
+        row.put("error", "");
+        row.put("updated_at", 20L);
+        row.put("artwork_ids", ids);
+        row.put("overwrite_existing", 0L);
+        row.put("next_index", nextIndex);
+        return row;
+    }
+
+    @Test
+    void concurrentResumeExecutesOnlyOnce() throws Exception {
+        var db = new SmartTagTestFakes.FakeDatabase();
+        var ai = new SmartTagTestFakes.FakeAi();
+        ai.entered = new java.util.concurrent.CountDownLatch(1);
+        ai.release = new java.util.concurrent.CountDownLatch(1);
+        var meta = new SmartTagTestFakes.FakeMetadata();
+        meta.put(42L, "月夜", "画师A");
+        var row = jobRow("job-race", "42", 0L);
+        db.session.queryResults.add(List.of(row));
+        db.session.queryResults.add(List.of(row));
+        var c = controller(db, ai, meta);
+        var first = new Thread(() -> c.resumeJob("job-race"));
+        first.start();
+        assertTrue(ai.entered.await(5, java.util.concurrent.TimeUnit.SECONDS));
+        // 第二个恢复请求在任务运行中到达：只报 running，不再入队执行。
+        db.session.queryResults.add(List.of(row));
+        var second = c.resumeJob("job-race");
+        assertEquals("running", second.status());
+        ai.release.countDown();
+        first.join(5000);
+        assertTrue(awaitJobStatus(db, "done"));
+        assertEquals(1, ai.chatBoundCalls);
+    }
+
+    @Test
+    void checkpointWriteFailureStopsJobAndIsQueryable() throws Exception {
+        var db = new SmartTagTestFakes.FakeDatabase();
+        var ai = new SmartTagTestFakes.FakeAi();
+        var meta = new SmartTagTestFakes.FakeMetadata();
+        meta.put(42L, "月夜", "画师A");
+        meta.put(43L, "海", "画师A");
+        var row = jobRow("job-ckpt", "42,43", 0L);
+        db.session.queryResults.add(List.of(row));
+        db.session.queryResults.add(List.of(row));
+        db.session.failOnInsertTable = "smart_tag_jobs";
+        var c = controller(db, ai, meta);
+        c.resumeJob("job-ckpt");
+        // 第一件打完后检查点写失败：停止推进，第二件不再调用模型。
+        for (int i = 0; i < 50 && ai.chatBoundCalls == 0; i++) {
+            Thread.sleep(100);
+        }
+        Thread.sleep(2000);
+        assertEquals(1, ai.chatBoundCalls);
+        var runningRow = jobRow("job-ckpt", "42,43", 0L);
+        runningRow.put("status", "running");
+        db.session.queryResults.add(List.of(runningRow));
+        var status = c.jobStatus("job-ckpt");
+        assertEquals("failed", status.status());
+        assertEquals("smart-tag.checkpoint-failed", status.error());
+    }
+
+    @Test
+    void providerWithdrawalPausesBatchJob() throws Exception {
+        var db = new SmartTagTestFakes.FakeDatabase();
+        var ai = new SmartTagTestFakes.FakeAi();
+        var mm = new SmartTagTestFakes.FakeMultimodal();
+        mm.throwOnInfer = true;
+        var meta = new SmartTagTestFakes.FakeMetadata();
+        meta.put(42L, "月夜", "画师A");
+        var thumb = java.nio.file.Files.createTempFile("smart-tag-thumb", ".jpg");
+        java.nio.file.Files.write(thumb,
+                new byte[]{(byte) 0xFF, (byte) 0xD8, (byte) 0xFF, 1, 2, 3, 4});
+        var assets = new SmartTagTestFakes.FakeAssets();
+        assets.thumbnailPath = thumb;
+        var service = new SmartTagService(ai, new SmartTagTestFakes.FakeServices(mm));
+        var c = new SmartTagController(service, new SmartTagStore(db), meta, assets);
+        try {
+            c.startJob(new SmartTagController.StartJobRequest(List.of(42L), false));
+            assertTrue(awaitJobStatus(db, "paused"));
+            assertEquals("smart-tag.config-changed", lastJobValue(db, "error"));
+        } finally {
+            java.nio.file.Files.deleteIfExists(thumb);
+        }
+    }
+
+    @Test
+    void settingsGateTaggingAndBatchSize() {
+        var db = new SmartTagTestFakes.FakeDatabase();
+        var meta = new SmartTagTestFakes.FakeMetadata();
+        meta.put(42L, "月夜", "画师A");
+        var disabled = new SmartTagController(
+                new SmartTagService(new SmartTagTestFakes.FakeAi()),
+                new SmartTagStore(db), meta, null,
+                new SmartTagSettings(false, 20, false, 8));
+        var err = assertThrows(ResponseStatusException.class,
+                () -> disabled.tagOne(42L, new SmartTagController.TagOneRequest(null)));
+        assertEquals(HttpStatus.SERVICE_UNAVAILABLE, err.getStatusCode());
+        var smallBatch = new SmartTagController(
+                new SmartTagService(new SmartTagTestFakes.FakeAi()),
+                new SmartTagStore(db), meta, null,
+                new SmartTagSettings(true, 1, false, 8));
+        var tooLarge = assertThrows(ResponseStatusException.class,
+                () -> smallBatch.startJob(
+                        new SmartTagController.StartJobRequest(List.of(42L, 43L), null)));
+        assertEquals(HttpStatus.BAD_REQUEST, tooLarge.getStatusCode());
+    }
+
+    @Test
+    void overwriteDefaultComesFromSettings() throws Exception {
+        var db = new SmartTagTestFakes.FakeDatabase();
+        var meta = new SmartTagTestFakes.FakeMetadata();
+        meta.put(42L, "月夜", "画师A");
+        // 已有标签 + 请求未传 overwrite + 设置默认覆盖：不应 409，应走覆盖保存。
+        db.session.queryResults.add(List.of());
+        db.session.queryResults.add(List.of());
+        var relation = new java.util.HashMap<String, Object>();
+        relation.put("tag_id", 101L);
+        relation.put("source", "ai");
+        relation.put("confidence", 0.9);
+        relation.put("fingerprint", null);
+        db.session.queryResults.add(List.of(relation));
+        db.session.queryResults.add(List.of(Map.of("display_name", "月夜")));
+        var c = new SmartTagController(
+                new SmartTagService(new SmartTagTestFakes.FakeAi()),
+                new SmartTagStore(db), meta, null,
+                new SmartTagSettings(true, 20, true, 8));
+        var out = c.tagOne(42L, new SmartTagController.TagOneRequest(null));
+        assertEquals("月夜下的猫", out.summary());
+        assertTrue(db.session.deletes.contains("artwork_smart_tags"));
     }
 
     @Test

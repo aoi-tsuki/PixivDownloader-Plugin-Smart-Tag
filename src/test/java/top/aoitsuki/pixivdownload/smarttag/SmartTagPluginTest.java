@@ -58,7 +58,8 @@ class SmartTagPluginTest {
         var contributions = plugin.guiConfigContributions();
         assertEquals(1, contributions.size());
         var keys = contributions.get(0).fields().stream().map(f -> f.key()).toList();
-        assertEquals(java.util.List.of("enabled", "batch-size", "overwrite-existing", "max-tags"),
+        assertEquals(java.util.List.of("smart-tag.enabled", "smart-tag.batch-size",
+                        "smart-tag.overwrite-existing", "smart-tag.max-tags"),
                 keys);
         var batchSize = contributions.get(0).fields().get(1);
         assertEquals(1, batchSize.minValue());
@@ -67,6 +68,48 @@ class SmartTagPluginTest {
         var maxTags = contributions.get(0).fields().get(3);
         assertEquals(8, maxTags.maxValue());
         assertEquals("8", maxTags.defaultValue());
+    }
+
+    @Test
+    void pf4jEntryProvidesFeaturePlugin() throws Exception {
+        // 描述符 plugin.class 指向的类必须能被宿主当 PF4J 入口加载：
+        // 继承 org.pf4j.Plugin 并实现 PixivPluginProvider。
+        var props = new java.util.Properties();
+        try (var in = getClass().getResourceAsStream("/plugin.properties")) {
+            props.load(in);
+        }
+        var entryClass = Class.forName(props.getProperty("plugin.class"));
+        assertTrue(org.pf4j.Plugin.class.isAssignableFrom(entryClass));
+        assertTrue(top.sywyar.pixivdownload.plugin.api.plugin.PixivPluginProvider.class
+                .isAssignableFrom(entryClass));
+        var provider = (top.sywyar.pixivdownload.plugin.api.plugin.PixivPluginProvider)
+                entryClass.getDeclaredConstructor().newInstance();
+        assertEquals("smart-tag", provider.featurePlugin().id());
+    }
+
+    @Test
+    void httpParametersAreExplicitlyNamed() throws Exception {
+        // Spring 7 参数绑定不能靠字节码参数名推断：每个 @PathVariable /
+        // @RequestParam 都必须显式写名字。
+        for (var controller : java.util.List.of(SmartTagController.class,
+                SmartTagCollectionController.class)) {
+            for (var method : controller.getDeclaredMethods()) {
+                for (var param : method.getParameters()) {
+                    var pathVar = param.getAnnotation(
+                            org.springframework.web.bind.annotation.PathVariable.class);
+                    if (pathVar != null) {
+                        assertTrue(!pathVar.value().isBlank(),
+                                controller.getSimpleName() + "." + method.getName());
+                    }
+                    var requestParam = param.getAnnotation(
+                            org.springframework.web.bind.annotation.RequestParam.class);
+                    if (requestParam != null) {
+                        assertTrue(!requestParam.value().isBlank(),
+                                controller.getSimpleName() + "." + method.getName());
+                    }
+                }
+            }
+        }
     }
 
     @Test

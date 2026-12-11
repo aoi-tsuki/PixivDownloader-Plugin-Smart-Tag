@@ -35,17 +35,17 @@ public class SmartTagCollectionController {
 
     @GetMapping("/search")
     public PagedResult<WorkSummary> search(
-            @RequestParam(required = false) String tags,
-            @RequestParam(required = false) String anyTags,
-            @RequestParam(required = false) String notTags,
-            @RequestParam(required = false) List<Long> authorIds,
-            @RequestParam(required = false) String authorNames,
-            @RequestParam(required = false, defaultValue = "any") String ai,
-            @RequestParam(required = false, defaultValue = "any") String r18,
-            @RequestParam(required = false, defaultValue = "0") int page,
-            @RequestParam(required = false, defaultValue = "20") int size,
-            @RequestParam(required = false, defaultValue = "date") String sort,
-            @RequestParam(required = false, defaultValue = "desc") String order) {
+            @RequestParam(value = "tags", required = false) String tags,
+            @RequestParam(value = "anyTags", required = false) String anyTags,
+            @RequestParam(value = "notTags", required = false) String notTags,
+            @RequestParam(value = "authorIds", required = false) List<Long> authorIds,
+            @RequestParam(value = "authorNames", required = false) String authorNames,
+            @RequestParam(value = "ai", required = false, defaultValue = "any") String ai,
+            @RequestParam(value = "r18", required = false, defaultValue = "any") String r18,
+            @RequestParam(value = "page", required = false, defaultValue = "0") int page,
+            @RequestParam(value = "size", required = false, defaultValue = "20") int size,
+            @RequestParam(value = "sort", required = false, defaultValue = "date") String sort,
+            @RequestParam(value = "order", required = false, defaultValue = "desc") String order) {
         try {
             return collections.search(new SmartTagCollections.SmartCollectionFilter(
                     split(tags), split(anyTags), split(notTags),

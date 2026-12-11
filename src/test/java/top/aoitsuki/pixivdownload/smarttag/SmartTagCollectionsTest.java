@@ -68,8 +68,9 @@ class SmartTagCollectionsTest {
         var db = new SmartTagTestFakes.FakeDatabase();
         var works = new SmartTagTestFakes.FakeWorks();
         works.allWorks = works(1, 2, 3, 4);
-        db.session.queryResults.add(vocab(tagRow(10, "月夜"), tagRow(11, "猫")));
+        db.session.queryResults.add(vocab(tagRow(10, "月夜")));
         db.session.queryResults.add(artworkRows(1, 2, 3));
+        db.session.queryResults.add(vocab(tagRow(11, "猫")));
         db.session.queryResults.add(artworkRows(2, 3, 4));
         var page = collections(db, works).search(filter(List.of("月夜", "猫"), List.of(), List.of()));
         assertEquals(List.of(2L, 3L), workIds(page));
@@ -83,8 +84,9 @@ class SmartTagCollectionsTest {
         var db = new SmartTagTestFakes.FakeDatabase();
         var works = new SmartTagTestFakes.FakeWorks();
         works.allWorks = works(1, 2, 3, 4, 5);
-        db.session.queryResults.add(vocab(tagRow(10, "月夜"), tagRow(11, "猫")));
+        db.session.queryResults.add(vocab(tagRow(11, "猫")));
         db.session.queryResults.add(artworkRows(2, 3, 4));
+        db.session.queryResults.add(vocab(tagRow(10, "月夜")));
         db.session.queryResults.add(artworkRows(1, 2));
         var page = collections(db, works).search(filter(List.of(), List.of("猫"), List.of("月夜")));
         assertEquals(List.of(3L, 4L), workIds(page));
@@ -106,12 +108,44 @@ class SmartTagCollectionsTest {
         var db = new SmartTagTestFakes.FakeDatabase();
         var works = new SmartTagTestFakes.FakeWorks();
         works.allWorks = works(1, 2);
-        db.session.queryResults.add(vocab(tagRow(10, "月夜")));
+        db.session.queryResults.add(List.of());
         var page = collections(db, works).search(filter(List.of("不存在"), List.of(), List.of()));
         assertTrue(page.content().isEmpty());
         assertEquals(0, page.totalElements());
         assertEquals(0, works.searchAllCalls);
         assertEquals(0, works.searchCalls);
+    }
+
+    @Test
+    void allAndAnyIntersectAfterUnion() throws SQLException {
+        // 必须有 A 且任一 B/C：只有 B 或 C、没有 A 的作品不能出现。
+        var db = new SmartTagTestFakes.FakeDatabase();
+        var works = new SmartTagTestFakes.FakeWorks();
+        works.allWorks = works(1, 2, 3, 4);
+        db.session.queryResults.add(vocab(tagRow(10, "A")));
+        db.session.queryResults.add(artworkRows(1, 2));
+        db.session.queryResults.add(vocab(tagRow(11, "B")));
+        db.session.queryResults.add(artworkRows(2, 3));
+        db.session.queryResults.add(vocab(tagRow(12, "C")));
+        db.session.queryResults.add(artworkRows(4));
+        var page = collections(db, works).search(
+                filter(List.of("A"), List.of("B", "C"), List.of()));
+        assertEquals(List.of(2L), workIds(page));
+    }
+
+    @Test
+    void unknownAnyTagContributesNothing() throws SQLException {
+        var db = new SmartTagTestFakes.FakeDatabase();
+        var works = new SmartTagTestFakes.FakeWorks();
+        works.allWorks = works(1, 2, 3);
+        db.session.queryResults.add(vocab(tagRow(10, "A")));
+        db.session.queryResults.add(artworkRows(1, 2));
+        db.session.queryResults.add(List.of());
+        db.session.queryResults.add(vocab(tagRow(11, "B")));
+        db.session.queryResults.add(artworkRows(2, 3));
+        var page = collections(db, works).search(
+                filter(List.of("A"), List.of("不存在", "B"), List.of()));
+        assertEquals(List.of(2L), workIds(page));
     }
 
     @Test

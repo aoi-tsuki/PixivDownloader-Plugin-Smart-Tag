@@ -3,6 +3,7 @@ package top.aoitsuki.pixivdownload.smarttag;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.core.env.Environment;
 import top.sywyar.pixivdownload.ai.AiChatClient;
 import top.sywyar.pixivdownload.core.work.query.WorkQuery;
 import top.sywyar.pixivdownload.core.work.service.WorkAssetService;
@@ -46,11 +47,24 @@ public class SmartTagPluginConfiguration {
         return new SmartTagStore(database);
     }
 
+    /** 设置页保存的 smart-tag.* 值；缺失时用与字段默认值一致的缺省。 */
+    @Bean
+    public SmartTagSettings smartTagSettings(Environment environment) {
+        var defaults = SmartTagSettings.defaults();
+        return new SmartTagSettings(
+                environment.getProperty("smart-tag.enabled", Boolean.class, defaults.enabled()),
+                environment.getProperty("smart-tag.batch-size", Integer.class, defaults.batchSize()),
+                environment.getProperty("smart-tag.overwrite-existing", Boolean.class,
+                        defaults.overwriteExisting()),
+                environment.getProperty("smart-tag.max-tags", Integer.class, defaults.maxTags()));
+    }
+
     @Bean
     public SmartTagService smartTagService(ObjectProvider<AiChatClient> aiChatClient,
-                                           ObjectProvider<PluginServices> pluginServices) {
+                                           ObjectProvider<PluginServices> pluginServices,
+                                           SmartTagSettings settings) {
         return new SmartTagService(aiChatClient.getIfAvailable(),
-                pluginServices.getIfAvailable());
+                pluginServices.getIfAvailable(), settings);
     }
 
     @Bean
@@ -63,9 +77,10 @@ public class SmartTagPluginConfiguration {
     @Bean(destroyMethod = "shutdown")
     public SmartTagController smartTagController(SmartTagService service, SmartTagStore store,
                                                 ObjectProvider<WorkMetadataRepository> metadata,
-                                                ObjectProvider<WorkAssetService> assets) {
+                                                ObjectProvider<WorkAssetService> assets,
+                                                SmartTagSettings settings) {
         return new SmartTagController(service, store, metadata.getIfAvailable(),
-                assets.getIfAvailable());
+                assets.getIfAvailable(), settings);
     }
 
     @Bean

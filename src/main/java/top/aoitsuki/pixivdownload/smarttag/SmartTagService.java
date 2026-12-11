@@ -44,10 +44,17 @@ public class SmartTagService {
 
     private final AiChatClient ai;
     private final PluginServices services;
+    private final SmartTagSettings settings;
 
     public SmartTagService(AiChatClient ai, PluginServices services) {
+        this(ai, services, SmartTagSettings.defaults());
+    }
+
+    public SmartTagService(AiChatClient ai, PluginServices services,
+                           SmartTagSettings settings) {
         this.ai = ai;
         this.services = services;
+        this.settings = settings;
     }
 
     /** 只有纯文本客户端的构造（多模态提供者缺席时的等价形态）。 */
@@ -207,7 +214,7 @@ public class SmartTagService {
                                         String expectedFingerprint) {
         var caps = inference.capabilities();
         var image = input.image();
-        String system = SmartTagPrompt.SYSTEM_IMAGE;
+        String system = SmartTagPrompt.systemImage(settings.maxTags());
         String user = SmartTagPrompt.forWork(input);
         if (!caps.mediaTypes().contains(image.mediaType())
                 || caps.maxMediaPerRequest() < 1
@@ -248,7 +255,7 @@ public class SmartTagService {
                 if (result.status() != MultimodalInference.Status.OK) {
                     return onStatus(result.status());
                 }
-                return SmartTagResult.parse(result.text());
+                return SmartTagResult.parse(result.text(), settings.maxTags());
             } finally {
                 try {
                     inference.close(upload.media());
@@ -286,13 +293,13 @@ public class SmartTagService {
         var result = fingerprint != null
                 ? client.chatBound(fingerprint, CALL_TYPE, messages, AiChatOptions.json())
                 : client.chat(CALL_TYPE, messages, AiChatOptions.json());
-        return SmartTagResult.parse(result);
+        return SmartTagResult.parse(result, settings.maxTags());
     }
 
     /** 纯文本消息列表（系统提示词 + 作品文本）。 */
-    static List<AiChatMessage> messagesFor(SmartTagInput input) {
+    List<AiChatMessage> messagesFor(SmartTagInput input) {
         return List.of(
-                AiChatMessage.system(SmartTagPrompt.SYSTEM),
+                AiChatMessage.system(SmartTagPrompt.system(settings.maxTags())),
                 AiChatMessage.user(SmartTagPrompt.forWork(input)));
     }
 
@@ -319,11 +326,11 @@ public class SmartTagService {
     public record SmartTagResult(List<String> tags, String summary, double confidence) {
         private static final ObjectMapper MAPPER = new ObjectMapper();
 
-        static SmartTagResult parse(AiChatResult aiResult) {
-            return parse(aiResult == null ? null : aiResult.content());
+        static SmartTagResult parse(AiChatResult aiResult, int maxTags) {
+            return parse(aiResult == null ? null : aiResult.content(), maxTags);
         }
 
-        static SmartTagResult parse(String content) {
+        static SmartTagResult parse(String content, int maxTags) {
             if (content == null || content.isBlank()) {
                 throw new IllegalArgumentException("smart-tag.empty-ai-result");
             }
@@ -336,7 +343,8 @@ public class SmartTagService {
             if (!root.isObject()) {
                 throw new IllegalArgumentException("smart-tag.bad-ai-json");
             }
-            // 标签：去空白、按小写去重（中文不受影响）、保留首次出现顺序，最多 8 个。
+            // 标签：去空白、按小写去重（中文不受影响）、保留首次出现顺序，
+            // 最多保留设置里的 maxTags 个。
             var seen = new LinkedHashSet<String>();
             var tags = new ArrayList<String>();
             var tagsNode = root.get("tags");
@@ -350,7 +358,7 @@ public class SmartTagService {
                         continue;
                     }
                     tags.add(tag);
-                    if (tags.size() >= 8) {
+                    if (tags.size() >= Math.max(1, maxTags)) {
                         break;
                     }
                 }

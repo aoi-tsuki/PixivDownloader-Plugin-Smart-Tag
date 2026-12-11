@@ -51,6 +51,17 @@ class SmartTagServiceTest {
     }
 
     @Test
+    void maxTagsSettingCapsParsedTags() throws AiClientException {
+        var ai = stubClient("{\"tags\": [\"一\", \"二\", \"三\", \"四\"], "
+                + "\"summary\": \"\", \"confidence\": 0.5}");
+        var service = new SmartTagService(ai, null,
+                new SmartTagSettings(true, 20, false, 2));
+        var result = service.tagOne(new SmartTagService.SmartTagInput(
+                1L, "月夜", "", List.of(), "画师A"));
+        assertEquals(List.of("一", "二"), result.tags());
+    }
+
+    @Test
     void tagOneRejectsBadJson() {
         var service = new SmartTagService(stubClient("这不是 JSON"));
         assertThrows(IllegalArgumentException.class, () -> service.tagOne(

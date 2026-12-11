@@ -22,8 +22,9 @@ Plugin Linking Exception，许可全文与精确源码链接见 `THIRD-PARTY-NOT
 
 ## 范围（只做这四件）
 
-1. 单个作品 / 批量选中作品打标签：输入第一页图片 + 标题 + 简介 + Pixiv 标签（无图片能力时只用文本），输出 3–8 个中文标签 + 一句话简介 + 置信度，JSON 输出。
-2. 标签管理：标签词表去重、合并同义词（如“猫 / 貓 / cat”归一）、人工改标签、删除 AI 标签。
+1. 单个作品 / 批量选中作品打标签：输入第一页图片 + 标题 + 简介 + Pixiv 标签（无图片能力时只用文本），输出中文标签（个数按设置「每件作品最多标签数」，默认最多 8 个） + 一句话简介 + 置信度，JSON 输出。
+2. 标签管理：标签词表按归一化名称去重（去首尾空白、转小写；不做同义词合并，
+   “猫 / 貓 / cat”是三个不同词条）、人工改标签显示名、删除标签。
 3. 智能收藏夹：按标签组合（与 / 或 / 非）、作者、是否 AI 生成作画来筛选已下载作品。
 4. 批量任务可断点续跑：每批写检查点，AI 配置变了就停下来等确认，不静默用新配置重跑。
 
@@ -34,13 +35,17 @@ Plugin Linking Exception，许可全文与精确源码链接见 `THIRD-PARTY-NOT
 - SDK：`io.github.sywyar.pixivdownloader:pixivdownload-sdk:2.0.0`（Maven Central 已验证，latest/release 均为 2.0.0，2026-12-01 查到；`provided`，不打进 JAR），`plugin.requires=2.0`。本插件的 groupId / 包名是 `top.aoitsuki.pixivdownload` / `top.aoitsuki.pixivdownload.smarttag`。
 - 语言：**Java 25**，Maven。SDK 2.0.0 的 class 文件是 Java 25（版本 69），JDK 17 编译会报 `class file has wrong version 69.0, should be 61.0`，旧文档的 JDK 17+ 已不适用；参考实现是抖音插件（`PixivDownloader-Plugin-Douyin`，插件 ID `douyin`，SDK 1.4 时代的模板）
 - `AiChatClient.chat(...)` 会抛受检异常 `AiClientException`，调用方必须捕获或声明；返回 `AiChatResult`（record：`content()`、`finishReason()`、三个 token 计数）。多模态 `MultimodalInference.infer(...)` 不抛业务异常，按 `Status` 返回结果码；宿主代理的准入 / 复制 / 生命周期错误以 `ServiceAccessException` 报告。
-- 插件结构：PF4J 入口 + Spring 子上下文 + 私有库（`privateSchema()` 思路，三张表见 `SmartTagStore.java` 注释）+ 独立页面 / 画廊扩展
-- 执行模式：先按 `declarative-process` 做（只做文本调用和本地库读写）；如果审核要求，再评估是否需要 `host-process-full-trust`
+- 插件结构：PF4J 入口（`SmartTagPf4jPlugin`，实现 `PixivPluginProvider` 返回
+  `SmartTagPlugin`）+ Spring 子上下文 + 私有库（三张表见 `SmartTagStore.java`
+  注释）+ 独立页面 / 侧栏导航
+- 执行模式：`host-process-full-trust`（描述符 `pixiv.execution-mode` 声明）：
+  控制器、Spring 子上下文、私有库与 AI 调用都在宿主进程内运行，安装时按
+  完全信任处理；风险信号 `NETWORK,FILE_READ,FILE_WRITE,HOST_DATA_ACCESS`。
 - 依赖：`multimodal-inference-contract@>=1.0`（必需，契约包自动安装）+ `ai?@1.0`（可选，纯文本降级；AI 未配置时插件只做标签管理，不报错、不自动调用）
 
 ## 本地开发
 
-2026-12-03 本机编译 + 单测已跑通（60 个测试全过）；完整 `mvn clean verify` 以候选 CI 为准。构建用 Temurin JDK 25 + Maven 3.8.7（解压包在 `~/workspace/.tools/`；仓库自带 Maven Wrapper，`./mvnw` 锁定 Maven 3.8.7）。
+2026-12-11 本机编译 + 单测已跑通（73 个测试全过）；完整 `mvn clean verify` 以候选 CI 为准。构建用 Temurin JDK 25 + Maven 3.8.7（解压包在 `~/workspace/.tools/`；仓库自带 Maven Wrapper，`./mvnw` 锁定 Maven 3.8.7）。
 
 ```sh
 # JDK 25 + Maven 3.8.7（或直接用仓库的 Wrapper）
@@ -69,10 +74,10 @@ Plugin Linking Exception，许可全文与精确源码链接见 `THIRD-PARTY-NOT
 
 未核对的点：官方模板的离线复现具体做法、`source-candidate.json` 里 `artifactPath` 的取值（本文件取真实产物路径 `target/pixivdownload-plugin-smart-tag-0.1.0.jar`；测试夹具里是 `target/plugin.jar`，模板工程可能把产物重命名为 `plugin.jar`）、以及投稿向导的 SDK 解析器是否还校验其他字段。推送后先在 GitHub 上看候选 CI 是否跑通；投稿向导若报候选不符，以官方模板为准改。
 
-## 当前状态（2026-12-03，0.1.0）
+## 当前状态（2026-12-11，0.1.0）
 
 - 看图打标签：经多模态推理契约把第一页图片 + 文本发给模型，
-  无图片能力时降级纯文本；60 个测试全过（本机编译 + 单测），完整构建以候选 CI 为准。
+  无图片能力时降级纯文本；73 个测试全过（本机编译 + 单测），完整构建以候选 CI 为准。
 - 作者 aoi-tsuki；groupId `top.aoitsuki.pixivdownload`、包名
   `top.aoitsuki.pixivdownload.smarttag`；许可证 MIT（`LICENSE` + pom
   `<licenses>`，SPDX：MIT）；`plugin.properties` 已按 SDK 2.0 文档逐项核对

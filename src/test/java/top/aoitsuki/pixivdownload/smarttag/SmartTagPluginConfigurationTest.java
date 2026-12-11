@@ -3,6 +3,7 @@ package top.aoitsuki.pixivdownload.smarttag;
 import org.junit.jupiter.api.Test;
 import org.springframework.context.annotation.AnnotationConfigApplicationContext;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -49,6 +50,31 @@ class SmartTagPluginConfigurationTest {
             assertNotNull(ctx.getBean(SmartTagController.class));
             assertNotNull(ctx.getBean(SmartTagCollections.class));
             assertNotNull(ctx.getBean(SmartTagCollectionController.class));
+        }
+    }
+
+    @Test
+    void settingsComeFromSavedProperties() {
+        var ctx = new AnnotationConfigApplicationContext();
+        ctx.getEnvironment().getPropertySources().addFirst(
+                new org.springframework.core.env.MapPropertySource("test",
+                        java.util.Map.of(
+                                "smart-tag.enabled", "false",
+                                "smart-tag.batch-size", "5",
+                                "smart-tag.overwrite-existing", "true",
+                                "smart-tag.max-tags", "2")));
+        ctx.getBeanFactory().registerSingleton("pluginDatabase",
+                new SmartTagTestFakes.FakeDatabase());
+        ctx.getBeanFactory().registerSingleton("workQueryService",
+                new SmartTagTestFakes.FakeWorks());
+        ctx.getBeanFactory().registerSingleton("workMetadataRepository",
+                new SmartTagTestFakes.FakeMetadata());
+        ctx.register(SmartTagPluginConfiguration.class);
+        ctx.refresh();
+        try (ctx) {
+            var settings = ctx.getBean(SmartTagSettings.class);
+            assertEquals(new SmartTagSettings(false, 5, true, 2), settings);
+            assertEquals(settings, ctx.getBean(SmartTagController.class).settings());
         }
     }
 

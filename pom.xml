@@ -43,6 +43,8 @@
     <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
     <maven.compiler.source>25</maven.compiler.source>
     <maven.compiler.target>25</maven.compiler.target>
+    <!-- 保留方法参数名：Spring MVC 参数绑定不依赖字节码外的推断。 -->
+    <maven.compiler.parameters>true</maven.compiler.parameters>
     <!-- 可复现构建：固定 jar 条目时间戳（相对时间以便与源码提交对应，
          实际提交时按发布提交的日期更新）；MANIFEST 的 Built-By / Build-Jdk
          由下面 maven-jar-plugin 的 manifestEntries 固定，避免因构建机器
@@ -90,6 +92,11 @@
 
   <build>
     <plugins>
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-compiler-plugin</artifactId>
+        <version>3.14.1</version>
+      </plugin>
       <plugin>
         <groupId>org.apache.maven.plugins</groupId>
         <artifactId>maven-surefire-plugin</artifactId>

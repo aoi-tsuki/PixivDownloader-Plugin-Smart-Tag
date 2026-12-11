@@ -50,6 +50,9 @@ public final class SmartTagStore {
     /** 人工改 / 人工打的标签来源。 */
     public static final String SOURCE_MANUAL = "manual";
 
+    /** 分页读取的单页大小；所有列表查询都读到不足一页为止。 */
+    private static final int PAGE_SIZE = 1000;
+
     private final PluginDatabase db;
 
     public SmartTagStore(PluginDatabase db) {
@@ -119,39 +122,68 @@ public final class SmartTagStore {
         return tag.strip().toLowerCase(java.util.Locale.ROOT);
     }
 
-    /** 列出全部标签词，按归一化名称排序。 */
+    /** 列出全部标签词，按归一化名称排序（分页读完，不静默截断）。 */
     public List<SmartTag> listTags() throws SQLException {
+        var out = new ArrayList<SmartTag>();
+        for (int offset = 0; ; offset += PAGE_SIZE) {
+            int pageOffset = offset;
+            var rows = db.read(session -> session.query(new Query(TAGS_TABLE,
+                    Map.of("id", col("id", TAGS_TABLE),
+                            "normalized_name", col("normalized_name", TAGS_TABLE),
+                            "display_name", col("display_name", TAGS_TABLE),
+                            "created_at", col("created_at", TAGS_TABLE)),
+                    null, List.of(), List.of(orderBy("normalized_name", TAGS_TABLE)),
+                    PAGE_SIZE, pageOffset)));
+            for (var row : rows) {
+                out.add(new SmartTag(longValue(row, "id"), stringValue(row, "normalized_name"),
+                        stringValue(row, "display_name"), longValue(row, "created_at")));
+            }
+            if (rows.size() < PAGE_SIZE) {
+                return List.copyOf(out);
+            }
+        }
+    }
+
+    /** 按归一化名称精确取一个词条；没有返回 null。 */
+    public SmartTag findTagByNormalizedName(String normalizedName) throws SQLException {
         var rows = db.read(session -> session.query(new Query(TAGS_TABLE,
                 Map.of("id", col("id", TAGS_TABLE),
                         "normalized_name", col("normalized_name", TAGS_TABLE),
                         "display_name", col("display_name", TAGS_TABLE),
                         "created_at", col("created_at", TAGS_TABLE)),
-                null, List.of(), List.of(orderBy("normalized_name", TAGS_TABLE)), 1000, 0)));
-        var out = new ArrayList<SmartTag>();
-        for (var row : rows) {
-            out.add(new SmartTag(longValue(row, "id"), stringValue(row, "normalized_name"),
-                    stringValue(row, "display_name"), longValue(row, "created_at")));
+                eq("normalized_name", TAGS_TABLE, normalizedName),
+                List.of(), List.of(), 1, 0)));
+        if (rows.isEmpty()) {
+            return null;
         }
-        return List.copyOf(out);
+        var row = rows.get(0);
+        return new SmartTag(longValue(row, "id"), stringValue(row, "normalized_name"),
+                stringValue(row, "display_name"), longValue(row, "created_at"));
     }
 
     /** 一件作品上的全部标签（先查关系行，再逐个取显示名；v1 接受 N+1，量小）。 */
     public List<ArtworkTag> tagsForArtwork(long artworkId) throws SQLException {
-        var rows = db.read(session -> session.query(new Query(ARTWORK_TAGS_TABLE,
-                Map.of("tag_id", col("tag_id", ARTWORK_TAGS_TABLE),
-                        "source", col("source", ARTWORK_TAGS_TABLE),
-                        "confidence", col("confidence", ARTWORK_TAGS_TABLE),
-                        "fingerprint", col("fingerprint", ARTWORK_TAGS_TABLE)),
-                eq("artwork_id", ARTWORK_TAGS_TABLE, artworkId),
-                List.of(), List.of(orderBy("created_at", ARTWORK_TAGS_TABLE)), 1000, 0)));
         var out = new ArrayList<ArtworkTag>();
-        for (var row : rows) {
-            long tagId = longValue(row, "tag_id");
-            out.add(new ArtworkTag(tagId, displayNameOf(tagId),
-                    stringValue(row, "source"), doubleValue(row, "confidence"),
-                    stringValue(row, "fingerprint")));
+        for (int offset = 0; ; offset += PAGE_SIZE) {
+            int pageOffset = offset;
+            var rows = db.read(session -> session.query(new Query(ARTWORK_TAGS_TABLE,
+                    Map.of("tag_id", col("tag_id", ARTWORK_TAGS_TABLE),
+                            "source", col("source", ARTWORK_TAGS_TABLE),
+                            "confidence", col("confidence", ARTWORK_TAGS_TABLE),
+                            "fingerprint", col("fingerprint", ARTWORK_TAGS_TABLE)),
+                    eq("artwork_id", ARTWORK_TAGS_TABLE, artworkId),
+                    List.of(), List.of(orderBy("created_at", ARTWORK_TAGS_TABLE)),
+                    PAGE_SIZE, pageOffset)));
+            for (var row : rows) {
+                long tagId = longValue(row, "tag_id");
+                out.add(new ArtworkTag(tagId, displayNameOf(tagId),
+                        stringValue(row, "source"), doubleValue(row, "confidence"),
+                        stringValue(row, "fingerprint")));
+            }
+            if (rows.size() < PAGE_SIZE) {
+                return List.copyOf(out);
+            }
         }
-        return List.copyOf(out);
     }
 
     /**
@@ -159,15 +191,23 @@ public final class SmartTagStore {
      * 智能收藏夹用它做标签组合的集合运算，不读核心库。
      */
     public List<Long> artworkIdsForTag(long tagId) throws SQLException {
-        var rows = db.read(session -> session.query(new Query(ARTWORK_TAGS_TABLE,
-                Map.of("artwork_id", col("artwork_id", ARTWORK_TAGS_TABLE)),
-                eq("tag_id", ARTWORK_TAGS_TABLE, tagId),
-                List.of(), List.of(orderBy("created_at", ARTWORK_TAGS_TABLE)), 10000, 0)));
+        // 分页读完整个关系集：排除条件用到它时，超出单页上限的作品
+        // 不能因为没读到就重新出现在结果里。
         var seen = new java.util.LinkedHashSet<Long>();
-        for (var row : rows) {
-            seen.add(longValue(row, "artwork_id"));
+        for (int offset = 0; ; offset += PAGE_SIZE) {
+            int pageOffset = offset;
+            var rows = db.read(session -> session.query(new Query(ARTWORK_TAGS_TABLE,
+                    Map.of("artwork_id", col("artwork_id", ARTWORK_TAGS_TABLE)),
+                    eq("tag_id", ARTWORK_TAGS_TABLE, tagId),
+                    List.of(), List.of(orderBy("created_at", ARTWORK_TAGS_TABLE)),
+                    PAGE_SIZE, pageOffset)));
+            for (var row : rows) {
+                seen.add(longValue(row, "artwork_id"));
+            }
+            if (rows.size() < PAGE_SIZE) {
+                return List.copyOf(seen);
+            }
         }
-        return List.copyOf(seen);
     }
 
     /**

@@ -165,6 +165,20 @@ final class SmartTagTestFakes {
         String lastChatBoundFingerprint;
         int chatBoundCalls;
         int chatCalls;
+        /** 并发测试用：chatBound 进入时 countDown 并等 release 放行。 */
+        java.util.concurrent.CountDownLatch entered;
+        java.util.concurrent.CountDownLatch release;
+
+        void gate() {
+            if (entered != null) {
+                entered.countDown();
+                try {
+                    release.await(5, java.util.concurrent.TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        }
 
         @Override
         public boolean isConfigured() {
@@ -194,6 +208,7 @@ final class SmartTagTestFakes {
                                       AiChatOptions options) throws AiClientException {
             lastChatBoundFingerprint = expectedFingerprint;
             chatBoundCalls++;
+            gate();
             return new AiChatResult(json, "stop", null, null, null);
         }
 
@@ -217,6 +232,7 @@ final class SmartTagTestFakes {
                                           AiChatOptions options) throws AiClientException {
                 lastChatBoundFingerprint = expectedFingerprint;
                 chatBoundCalls++;
+                gate();
                 return new AiChatResult(json, "stop", null, null, null);
             }
 
@@ -361,6 +377,7 @@ final class SmartTagTestFakes {
         Status openStatus = Status.OK;
         Status inferStatus = Status.OK;
         int mediaUnavailableTimes;
+        boolean throwOnInfer;
         int openCalls;
         int appendCalls;
         int inferCalls;
@@ -392,6 +409,11 @@ final class SmartTagTestFakes {
         @Override
         public Result infer(Request request) {
             inferCalls++;
+            if (throwOnInfer) {
+                throw new top.sywyar.pixivdownload.plugin.api.service.ServiceAccessException(
+                        top.sywyar.pixivdownload.plugin.api.service.ServiceAccessException
+                                .Reason.UNAVAILABLE);
+            }
             lastRequest = request;
             if (mediaUnavailableTimes > 0) {
                 mediaUnavailableTimes--;

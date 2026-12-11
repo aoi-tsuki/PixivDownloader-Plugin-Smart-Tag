@@ -176,6 +176,38 @@ class SmartTagStoreTest {
     }
 
     @Test
+    void listTagsReadsPastFirstPage() throws SQLException {
+        var db = new FakeDatabase();
+        var firstPage = new java.util.ArrayList<Map<String, Object>>();
+        for (long i = 1; i <= 1000; i++) {
+            firstPage.add(Map.of("id", i, "normalized_name", "tag" + i,
+                    "display_name", "tag" + i, "created_at", 1L));
+        }
+        db.session.queryResults.add(firstPage);
+        db.session.queryResults.add(List.of(Map.of("id", 1001L,
+                "normalized_name", "tag1001", "display_name", "tag1001", "created_at", 1L)));
+        var tags = new SmartTagStore(db).listTags();
+        assertEquals(1001, tags.size());
+        assertEquals("tag1001", tags.get(1000).normalizedName());
+    }
+
+    @Test
+    void artworkIdsForTagReadsPastFirstPage() throws SQLException {
+        // 排除条件跨页：第二页的作品也必须在集合里，不能静默截断后重新出现。
+        var db = new FakeDatabase();
+        var firstPage = new java.util.ArrayList<Map<String, Object>>();
+        for (long i = 1; i <= 1000; i++) {
+            firstPage.add(Map.of("artwork_id", i));
+        }
+        db.session.queryResults.add(firstPage);
+        db.session.queryResults.add(List.of(Map.of("artwork_id", 1001L),
+                Map.of("artwork_id", 1002L)));
+        var ids = new SmartTagStore(db).artworkIdsForTag(10L);
+        assertEquals(1002, ids.size());
+        assertTrue(ids.contains(1002L));
+    }
+
+    @Test
     void loadJobReturnsNullWhenAbsent() throws SQLException {
         var db = new FakeDatabase();
         var store = new SmartTagStore(db);

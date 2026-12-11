@@ -124,17 +124,23 @@ public class SmartTagPlugin implements PixivFeaturePlugin {
 
     @Override
     public List<GuiConfigContribution> guiConfigContributions() {
+        // key 与 SmartTagPluginConfiguration 从 Environment 读的 smart-tag.* 一致；
+        // 保存后热重载，四个字段都在执行路径上（见 SmartTagSettings）。
         var group = new GuiConfigGroupContribution(ID, "config.group.smart-tag",
                 I18N_NAMESPACE, 10, true);
-        var enabled = new GuiConfigFieldContribution("enabled", ID,
-                "config.field.enabled", GuiConfigFieldType.BOOL, "true", 1);
-        var batchSize = new GuiConfigFieldContribution("batch-size", ID,
+        var enabled = new GuiConfigFieldContribution("smart-tag.enabled", ID,
+                "config.field.enabled", null, I18N_NAMESPACE,
+                GuiConfigFieldType.BOOL, "true", 1, false, GuiConfigEffect.HOT_RELOAD,
+                List.of(), List.of(), List.of(), null, null);
+        var batchSize = new GuiConfigFieldContribution("smart-tag.batch-size", ID,
                 "config.field.batch-size", "config.field.batch-size.help", I18N_NAMESPACE,
                 GuiConfigFieldType.INT, "20", 2, false, GuiConfigEffect.HOT_RELOAD,
                 List.of(), List.of(), List.of(), 1, 50);
-        var overwrite = new GuiConfigFieldContribution("overwrite-existing", ID,
-                "config.field.overwrite-existing", GuiConfigFieldType.BOOL, "false", 3);
-        var maxTags = new GuiConfigFieldContribution("max-tags", ID,
+        var overwrite = new GuiConfigFieldContribution("smart-tag.overwrite-existing", ID,
+                "config.field.overwrite-existing", null, I18N_NAMESPACE,
+                GuiConfigFieldType.BOOL, "false", 3, false, GuiConfigEffect.HOT_RELOAD,
+                List.of(), List.of(), List.of(), null, null);
+        var maxTags = new GuiConfigFieldContribution("smart-tag.max-tags", ID,
                 "config.field.max-tags", "config.field.max-tags.help", I18N_NAMESPACE,
                 GuiConfigFieldType.INT, "8", 4, false, GuiConfigEffect.HOT_RELOAD,
                 List.of(), List.of(), List.of(), 1, 8);
