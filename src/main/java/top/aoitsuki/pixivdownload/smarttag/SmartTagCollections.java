@@ -128,7 +128,8 @@ public final class SmartTagCollections {
                 .toList();
         int total = matched.size();
         int totalPages = total == 0 ? 0 : (total + filter.size() - 1) / filter.size();
-        int from = Math.min(filter.page() * filter.size(), total);
+        // page 只钳下限，page * size 用 long 算，避免大 page 时 int 溢出成负数。
+        int from = (int) Math.min((long) filter.page() * filter.size(), total);
         int to = Math.min(from + filter.size(), total);
         return new PagedResult<>(matched.subList(from, to), total,
                 filter.page(), filter.size(), totalPages);

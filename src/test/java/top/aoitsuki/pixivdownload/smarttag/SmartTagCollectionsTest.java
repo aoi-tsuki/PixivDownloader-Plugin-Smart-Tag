@@ -208,4 +208,33 @@ class SmartTagCollectionsTest {
         assertThrows(IllegalStateException.class,
                 () -> c.search(filter(List.of(), List.of(), List.of())));
     }
+
+    @Test
+    void hugePageDoesNotOverflow() throws SQLException {
+        var db = new SmartTagTestFakes.FakeDatabase();
+        var works = new SmartTagTestFakes.FakeWorks();
+        works.allWorks = works(1, 2, 3);
+        db.session.queryResults.add(vocab(tagRow(10, "月夜")));
+        db.session.queryResults.add(artworkRows(1, 2, 3));
+        var page = collections(db, works).search(
+                new SmartTagCollections.SmartCollectionFilter(
+                        List.of("月夜"), List.of(), List.of(), List.of(), List.of(),
+                        "any", "any", 30_000_000, 100, "date", "desc"));
+        assertTrue(page.content().isEmpty());
+        assertEquals(3, page.totalElements());
+    }
+
+    @Test
+    void galleryUnavailableMapsTo503() {
+        var db = new SmartTagTestFakes.FakeDatabase();
+        var controller = new SmartTagCollectionController(
+                new SmartTagCollections(new SmartTagStore(db), null));
+        var err = assertThrows(
+                org.springframework.web.server.ResponseStatusException.class,
+                () -> controller.search(null, null, null, null, null,
+                        "any", "any", 0, 20, "date", "desc"));
+        assertEquals(org.springframework.http.HttpStatus.SERVICE_UNAVAILABLE,
+                err.getStatusCode());
+        assertEquals("smart-tag.gallery-unavailable", err.getReason());
+    }
 }

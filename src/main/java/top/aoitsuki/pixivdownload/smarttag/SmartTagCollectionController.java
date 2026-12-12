@@ -55,6 +55,10 @@ public class SmartTagCollectionController {
                     "smart-tag.storage-unavailable", e);
         } catch (IllegalArgumentException e) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, e.getMessage(), e);
+        } catch (IllegalStateException e) {
+            // 画廊服务缺席等状态问题与主控制器一致映射 503，不裸奔 500。
+            throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE,
+                    e.getMessage(), e);
         }
     }
 

@@ -423,6 +423,26 @@ class SmartTagControllerTest {
     }
 
     @Test
+    void startJobRejectsNullAndNonPositiveIds() {
+        var db = new SmartTagTestFakes.FakeDatabase();
+        var c = controller(db, new SmartTagTestFakes.FakeAi(),
+                new SmartTagTestFakes.FakeMetadata());
+        var withNull = assertThrows(ResponseStatusException.class,
+                () -> c.startJob(new SmartTagController.StartJobRequest(
+                        java.util.Arrays.asList(42L, null), false)));
+        assertEquals(HttpStatus.BAD_REQUEST, withNull.getStatusCode());
+        assertEquals("smart-tag.invalid-artwork-id", withNull.getReason());
+        var withNegative = assertThrows(ResponseStatusException.class,
+                () -> c.startJob(new SmartTagController.StartJobRequest(
+                        List.of(42L, -1L), false)));
+        assertEquals(HttpStatus.BAD_REQUEST, withNegative.getStatusCode());
+        var withZero = assertThrows(ResponseStatusException.class,
+                () -> c.startJob(new SmartTagController.StartJobRequest(
+                        List.of(0L), false)));
+        assertEquals(HttpStatus.BAD_REQUEST, withZero.getStatusCode());
+    }
+
+    @Test
     void settingsGateTaggingAndBatchSize() {
         var db = new SmartTagTestFakes.FakeDatabase();
         var meta = new SmartTagTestFakes.FakeMetadata();

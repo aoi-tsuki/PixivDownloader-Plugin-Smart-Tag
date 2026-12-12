@@ -252,6 +252,12 @@ public class SmartTagController implements DisposableBean {
         if (request == null || request.artworkIds() == null || request.artworkIds().isEmpty()) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "smart-tag.empty-job");
         }
+        // 受理时校验 id：null 会让 List.copyOf 抛 NPE 裸奔 500，非正 id
+        // 会被受理后跑到该件才失败、整批停在中间；都在这里 400 拒绝。
+        if (request.artworkIds().stream().anyMatch(id -> id == null || id <= 0)) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST,
+                    "smart-tag.invalid-artwork-id");
+        }
         var ids = List.copyOf(new LinkedHashSet<>(request.artworkIds()));
         if (ids.size() > properties.snapshot().batchSize()) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST,
