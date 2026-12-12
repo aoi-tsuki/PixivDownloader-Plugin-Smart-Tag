@@ -1,10 +1,14 @@
 package top.aoitsuki.pixivdownload.smarttag;
 
 import io.swagger.v3.oas.annotations.Operation;
+import io.swagger.v3.oas.annotations.media.Content;
+import io.swagger.v3.oas.annotations.media.Schema;
 import io.swagger.v3.oas.annotations.Parameter;
 import io.swagger.v3.oas.annotations.responses.ApiResponse;
 import io.swagger.v3.oas.annotations.responses.ApiResponses;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
@@ -12,7 +16,9 @@ import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.server.ResponseStatusException;
 import top.sywyar.pixivdownload.core.work.model.PagedResult;
 import top.sywyar.pixivdownload.core.work.model.WorkSummary;
+import top.sywyar.pixivdownload.core.web.KnownErrorCodes;
 import top.sywyar.pixivdownload.plugin.api.plugin.PluginManagedBean;
+import top.sywyar.pixivdownload.plugin.api.web.ApiErrorResponse;
 
 import java.sql.SQLException;
 import java.util.List;
@@ -29,6 +35,10 @@ import java.util.List;
 @RestController
 @PluginManagedBean
 @RequestMapping("/api/plugins/smart-tag/collections")
+@KnownErrorCodes(status = "400", value = {"smart-tag.bad-ai-filter",
+        "smart-tag.bad-r18-filter", "smart-tag.bad-author-id"})
+@KnownErrorCodes(status = "503", value = {"smart-tag.gallery-unavailable",
+        "smart-tag.storage-unavailable"})
 public class SmartTagCollectionController {
 
     private final SmartTagCollections collections;
@@ -37,24 +47,28 @@ public class SmartTagCollectionController {
         this.collections = collections;
     }
 
+    /** 业务错误转统一错误结构，保留 smart-tag.* 原因键。 */
+    @ExceptionHandler(SmartTagApiException.class)
+    public ResponseEntity<ApiErrorResponse> handleApiError(SmartTagApiException e) {
+        return e.toResponse();
+    }
+
     @GetMapping("/search")
-    @Operation(summary = "按智能标签组合、作者与 AI 生成标记筛选作品")
+    @Operation(summary = "Search artworks by smart-tag combination")
     @ApiResponses({
-            @ApiResponse(responseCode = "200", description = "筛选结果分页"),
-            @ApiResponse(responseCode = "400",
-                    description = "筛选参数不合法（smart-tag.bad-ai-filter / "
-                            + "smart-tag.bad-r18-filter / smart-tag.bad-author-id）"),
-            @ApiResponse(responseCode = "503",
-                    description = "画廊服务或私有库不可用（smart-tag.gallery-unavailable / "
-                            + "smart-tag.storage-unavailable）")})
+            @ApiResponse(responseCode = "200", useReturnTypeSchema = true, description = "Result page"),
+            @ApiResponse(responseCode = "400", content = @Content(mediaType = "application/json", schema = @Schema(implementation = ApiErrorResponse.Basic.class)),
+                    description = "Error"),
+            @ApiResponse(responseCode = "503", content = @Content(mediaType = "application/json", schema = @Schema(implementation = ApiErrorResponse.Basic.class)),
+                    description = "Error")})
     public PagedResult<WorkSummary> search(
-            @Parameter(description = "必须同时有的标签名或当前显示名，逗号分隔")
+            @Parameter(description = "Error")
             @RequestParam(value = "tags", required = false) String tags,
-            @Parameter(description = "任意一个即可的标签名或当前显示名，逗号分隔")
+            @Parameter(description = "Error")
             @RequestParam(value = "anyTags", required = false) String anyTags,
-            @Parameter(description = "排除的标签名或当前显示名，逗号分隔")
+            @Parameter(description = "Error")
             @RequestParam(value = "notTags", required = false) String notTags,
-            @Parameter(description = "作者 id，逗号分隔；空段忽略")
+            @Parameter(description = "Error")
             @RequestParam(value = "authorIds", required = false) String authorIds,
             @RequestParam(value = "authorNames", required = false) String authorNames,
             @RequestParam(value = "ai", required = false, defaultValue = "any") String ai,
@@ -69,13 +83,13 @@ public class SmartTagCollectionController {
                     parseAuthorIds(authorIds), split(authorNames),
                     ai, r18, page, size, sort, order));
         } catch (SQLException e) {
-            throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE,
+            throw new SmartTagApiException(HttpStatus.SERVICE_UNAVAILABLE,
                     "smart-tag.storage-unavailable", e);
         } catch (IllegalArgumentException e) {
-            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, e.getMessage(), e);
+            throw new SmartTagApiException(HttpStatus.BAD_REQUEST, e.getMessage(), e);
         } catch (IllegalStateException e) {
             // 画廊服务缺席等状态问题与主控制器一致映射 503，不裸奔 500。
-            throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE,
+            throw new SmartTagApiException(HttpStatus.SERVICE_UNAVAILABLE,
                     e.getMessage(), e);
         }
     }
@@ -97,7 +111,7 @@ public class SmartTagCollectionController {
             try {
                 out.add(Long.parseLong(trimmed));
             } catch (NumberFormatException e) {
-                throw new ResponseStatusException(HttpStatus.BAD_REQUEST,
+                throw new SmartTagApiException(HttpStatus.BAD_REQUEST,
                         "smart-tag.bad-author-id", e);
             }
         }

@@ -41,8 +41,13 @@ public final class SmartTagBatchSession {
         this.fingerprint = fingerprint;
     }
 
-    static SmartTagBatchSession multimodal(SmartTagService service, String fingerprint) {
-        return new SmartTagBatchSession(service, Mode.MULTIMODAL, null, null, fingerprint);
+    static SmartTagBatchSession multimodal(SmartTagService service, String fingerprint,
+                                           AiChatClient boundTextClient,
+                                           AiChatClient textSource) {
+        // 降级纯文本同样用会话开始时绑定的文本客户端：指纹相同也不能
+        // 证明活动能力仍属于原提供者，撤回后不得转接替代者。
+        return new SmartTagBatchSession(service, Mode.MULTIMODAL,
+                boundTextClient, textSource, fingerprint);
     }
 
     static SmartTagBatchSession text(SmartTagService service, AiChatClient bound,
@@ -58,6 +63,10 @@ public final class SmartTagBatchSession {
 
     AiChatClient boundTextClient() {
         return boundTextClient;
+    }
+
+    AiChatClient textSource() {
+        return textSource;
     }
 
     /** 创建时记下的配置指纹；纯文本实现不支持配置绑定时为 null。 */

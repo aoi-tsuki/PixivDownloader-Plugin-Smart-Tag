@@ -53,11 +53,21 @@
   }
 
   // —— 按设置初始化：覆盖勾选框取设置页的默认值 ——
+  // 只对用户尚未操作过的字段应用初始化值：迟到的设置响应不能把用户
+  // 已取消勾选的覆盖选项重新勾上。
+  var overwriteTouched = { singleOverwrite: false, batchOverwrite: false };
+  ["singleOverwrite", "batchOverwrite"].forEach(function (id) {
+    $(id).addEventListener("change", function () { overwriteTouched[id] = true; });
+  });
   request("/api/plugins/smart-tag/settings")
     .then(function (settings) {
       if (settings && typeof settings.overwriteExisting === "boolean") {
-        $("singleOverwrite").checked = settings.overwriteExisting;
-        $("batchOverwrite").checked = settings.overwriteExisting;
+        if (!overwriteTouched.singleOverwrite) {
+          $("singleOverwrite").checked = settings.overwriteExisting;
+        }
+        if (!overwriteTouched.batchOverwrite) {
+          $("batchOverwrite").checked = settings.overwriteExisting;
+        }
       }
     })
     .catch(function () { /* 取不到设置时保持页面默认（不覆盖） */ });
@@ -118,7 +128,31 @@
 
   // —— 批量任务 ——
   var pollTimer = null;
-  var pollSeq = 0;
+  // 启动 / 恢复 / 取消 / 查询共享同一请求代次：迟到的旧响应不覆盖
+  // 当前展示的任务；同一任务的轮询不并发，旧响应不回退进度。
+  var jobSeq = 0;
+
+  var JOB_ERROR_TEXT = {
+    "smart-tag.cancelled": ["page.msg.err-cancelled", "已取消，可恢复继续"],
+    "smart-tag.interrupted": ["page.msg.err-interrupted",
+      "任务已中断（无执行者），恢复可能再次调用模型并产生费用"],
+    "smart-tag.result-uncertain": ["page.msg.err-uncertain",
+      "推理已执行但结果未保存，恢复重试可能再次调用模型并产生费用"],
+    "smart-tag.config-changed": ["page.msg.err-config-changed",
+      "AI 配置已变化，任务暂停"],
+    "smart-tag.config-unverifiable": ["page.msg.err-config-unverifiable",
+      "AI 配置不可验证，任务暂停"],
+    "smart-tag.disabled": ["page.msg.err-disabled", "智能标签已关闭，任务暂停"],
+    "smart-tag.plugin-stopping": ["page.msg.err-stopping", "插件停止，任务暂停"],
+    "smart-tag.queue-full": ["page.msg.err-queue-full", "队列已满，任务暂停"],
+    "smart-tag.ai-failed": ["page.msg.err-ai-failed", "AI 调用失败"],
+    "smart-tag.checkpoint-failed": ["page.msg.err-checkpoint", "检查点写入失败"]
+  };
+
+  function jobErrorText(code) {
+    var entry = JOB_ERROR_TEXT[code];
+    return entry ? t(entry[0], entry[1]) : code;
+  }
 
   function showJob(job) {
     var total = (job.artworkIds || []).length;
@@ -126,7 +160,8 @@
     $("batchStatus").textContent = t("page.msg.job", "任务") + " " + job.jobId
       + "：" + job.status
       + "，" + t("page.msg.progress", "进度") + " " + done + " / " + total
-      + (job.error ? "，" + t("page.msg.reason", "原因") + "：" + job.error : "");
+      + (job.error ? "，" + t("page.msg.reason", "原因") + "："
+          + jobErrorText(job.error) : "");
     return job.status;
   }
 
@@ -134,21 +169,24 @@
     if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
   }
 
-  function pollJob(jobId) {
+  function pollJob(jobId, seq) {
     stopPolling();
-    var seq = ++pollSeq;
+    var inFlight = false;
     var tick = function () {
+      if (inFlight) { return; }
+      inFlight = true;
       request("/api/plugins/smart-tag/jobs/" + encodeURIComponent(jobId))
         .then(function (job) {
-          if (seq !== pollSeq) { return; }
+          if (seq !== jobSeq) { return; }
           if (showJob(job) !== "running") { stopPolling(); }
         })
         .catch(function (e) {
-          if (seq !== pollSeq) { return; }
+          if (seq !== jobSeq) { return; }
           $("batchStatus").textContent =
             t("page.msg.query-failed", "查询进度失败") + "：" + e.message;
           stopPolling();
-        });
+        })
+        .finally(function () { inFlight = false; });
     };
     tick();
     pollTimer = setInterval(tick, 2000);
@@ -172,14 +210,17 @@
       return;
     }
     batchButton.disabled = true;
+    var seq = ++jobSeq;
     $("batchStatus").textContent = t("page.msg.starting", "启动批量任务…");
     postJson("/api/plugins/smart-tag/jobs",
         { artworkIds: tokens.map(Number), overwrite: $("batchOverwrite").checked })
       .then(function (accepted) {
+        if (seq !== jobSeq) { return; }
         $("jobId").value = accepted.jobId;
-        pollJob(accepted.jobId);
+        pollJob(accepted.jobId, seq);
       })
       .catch(function (e) {
+        if (seq !== jobSeq) { return; }
         $("batchStatus").textContent =
           t("page.msg.start-failed", "启动失败") + "：" + e.message;
       })
@@ -188,7 +229,7 @@
 
   $("jobQueryButton").addEventListener("click", function () {
     var jobId = $("jobId").value.trim();
-    if (jobId) pollJob(jobId);
+    if (jobId) pollJob(jobId, ++jobSeq);
   });
 
   var resumeButton = $("jobResumeButton");
@@ -196,10 +237,12 @@
     var jobId = $("jobId").value.trim();
     if (!jobId) return;
     resumeButton.disabled = true;
+    var seq = ++jobSeq;
     $("batchStatus").textContent = t("page.msg.resuming", "恢复任务…");
     postJson("/api/plugins/smart-tag/jobs/" + encodeURIComponent(jobId) + "/resume", {})
-      .then(function () { pollJob(jobId); })
+      .then(function () { if (seq === jobSeq) { pollJob(jobId, seq); } })
       .catch(function (e) {
+        if (seq !== jobSeq) { return; }
         $("batchStatus").textContent =
           t("page.msg.resume-failed", "恢复失败") + "：" + e.message;
       })
@@ -211,10 +254,12 @@
     var jobId = $("jobId").value.trim();
     if (!jobId) return;
     cancelButton.disabled = true;
+    var seq = ++jobSeq;
     $("batchStatus").textContent = t("page.msg.cancelling", "取消任务…");
     postJson("/api/plugins/smart-tag/jobs/" + encodeURIComponent(jobId) + "/cancel", {})
-      .then(function () { pollJob(jobId); })
+      .then(function () { if (seq === jobSeq) { pollJob(jobId, seq); } })
       .catch(function (e) {
+        if (seq !== jobSeq) { return; }
         $("batchStatus").textContent =
           t("page.msg.cancel-failed", "取消失败") + "：" + e.message;
       })

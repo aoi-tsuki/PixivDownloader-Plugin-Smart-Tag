@@ -149,7 +149,14 @@ public class SmartTagService {
             if (expectedFingerprint != null && !expectedFingerprint.equals(fingerprint)) {
                 throw new IllegalStateException("smart-tag.config-changed");
             }
-            return SmartTagBatchSession.multimodal(this, fingerprint);
+            // 会话开始时就绑定降级用的文本客户端（无图作品时用）：
+            // 绑定不支持 / 未配置时 bound 为 null，降级时暂停，
+            // 不在执行中途重新取得当前活动客户端。
+            AiChatClient bound = null;
+            if (textAvailable()) {
+                bound = ai.bind().orElse(null);
+            }
+            return SmartTagBatchSession.multimodal(this, fingerprint, bound, ai);
         }
         if (!textAvailable()) {
             throw new IllegalStateException(expectedFingerprint != null
@@ -233,11 +240,13 @@ public class SmartTagService {
                                                           SmartTagInput input)
             throws AiClientException {
         String fingerprint = session.fingerprint();
-        if (fingerprint == null || !textAvailable()
-                || !fingerprint.equals(ai.configurationFingerprint().orElse(null))) {
+        var bound = session.boundTextClient();
+        var source = session.textSource();
+        if (fingerprint == null || bound == null || source == null
+                || !fingerprint.equals(source.configurationFingerprint().orElse(null))) {
             throw new IllegalStateException("smart-tag.config-changed");
         }
-        return tagWithText(input, null, fingerprint);
+        return tagWithText(input, bound, fingerprint);
     }
 
     /**

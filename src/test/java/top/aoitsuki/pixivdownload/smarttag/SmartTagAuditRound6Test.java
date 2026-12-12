@@ -143,7 +143,9 @@ class SmartTagAuditRound6Test {
         var b = c.startJob(new SmartTagController.StartJobRequest(List.of(43L), false));
         properties.setEnabled(false);
         ai.release.countDown();
-        assertTrue(awaitJob(db, a.jobId(), "done"));
+        // 推理期间关开关：提交前复查，A 的结果不提交、落 paused；
+        // 排队的 B 不再调用模型。
+        assertTrue(awaitJob(db, a.jobId(), "paused"));
         assertTrue(awaitJob(db, b.jobId(), "paused"));
         assertEquals("smart-tag.disabled", jobValue(db, b.jobId(), "error"));
         assertEquals(1, ai.chatBoundCalls);
@@ -370,8 +372,7 @@ class SmartTagAuditRound6Test {
         var works = new SmartTagTestFakes.FakeWorks();
         works.allWorks = List.of(new WorkSummary(WorkType.ARTWORK, 1L),
                 new WorkSummary(WorkType.ARTWORK, 2L));
-        // 原始名称「猫」改显示名为「小猫」：按归一化名查不到，按显示名查到。
-        db.session.queryResults.add(List.of());
+        // 原始名称「猫」改显示名为「小猫」：词表扫描按显示名归一化匹配。
         db.session.queryResults.add(List.of(Map.of(
                 "id", 10L, "normalized_name", "猫", "display_name", "小猫",
                 "created_at", 1L)));

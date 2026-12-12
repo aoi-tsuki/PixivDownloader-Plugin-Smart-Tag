@@ -237,6 +237,8 @@ final class SmartTagTestFakes {
         java.util.concurrent.CountDownLatch release;
         /** 非空时 chatBound 抛带此原文的 AiClientException（诊断脱敏测试）。 */
         String throwMessage;
+        /** true 时普通 chat() 也走 entered/release 门控（单件占锁测试）。 */
+        boolean gateChat;
 
         void gate() {
             if (entered != null) {
@@ -268,6 +270,9 @@ final class SmartTagTestFakes {
         public AiChatResult chat(String callType, List<AiChatMessage> messages,
                                  AiChatOptions options) throws AiClientException {
             chatCalls++;
+            if (gateChat) {
+                gate();
+            }
             return new AiChatResult(json, "stop", null, null, null);
         }
 

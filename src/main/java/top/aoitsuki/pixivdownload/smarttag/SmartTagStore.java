@@ -162,30 +162,24 @@ public final class SmartTagStore {
     }
 
     /**
-     * 按显示名精确取词条（归一化后比较）：标签改名后收藏夹按新显示名也能查到，
-     * 不必知道原始归一化名称。多个词条同显示名时取 id 最小的一个。
+     * 按名称取全部匹配词条：归一化名称相同，或当前显示名归一化后相同。
+     * 归一化统一在 Java 侧做（Unicode 小写），不依赖数据库 LOWER_ASCII，
+     * Été 这类显示名也能查到；多个词条同显示名时全部返回，调用方取并集，
+     * 内部关联仍用稳定标签 id。
      */
-    public SmartTag findTagByDisplayName(String displayName) throws SQLException {
-        String wanted = normalize(displayName);
+    public List<SmartTag> findTagsByName(String name) throws SQLException {
+        String wanted = normalize(name);
         if (wanted.isEmpty()) {
-            return null;
+            return List.of();
         }
-        var rows = read(session -> session.query(new Query(TAGS_TABLE,
-                Map.of("id", col("id", TAGS_TABLE),
-                        "normalized_name", col("normalized_name", TAGS_TABLE),
-                        "display_name", col("display_name", TAGS_TABLE),
-                        "created_at", col("created_at", TAGS_TABLE)),
-                Expression.call(Expression.Operator.EQUAL,
-                        Expression.call(Expression.Operator.LOWER_ASCII,
-                                col("display_name", TAGS_TABLE)),
-                        Expression.value(wanted)),
-                List.of(), List.of(orderBy("id", TAGS_TABLE)), 1, 0)));
-        if (rows.isEmpty()) {
-            return null;
+        var out = new ArrayList<SmartTag>();
+        for (var tag : listTags()) {
+            if (tag.normalizedName().equals(wanted)
+                    || normalize(tag.displayName()).equals(wanted)) {
+                out.add(tag);
+            }
         }
-        var row = rows.get(0);
-        return new SmartTag(longValue(row, "id"), stringValue(row, "normalized_name"),
-                stringValue(row, "display_name"), longValue(row, "created_at"));
+        return List.copyOf(out);
     }
 
     /** 一件作品上的全部标签（先查关系行，再逐个取显示名；v1 接受 N+1，量小）。 */

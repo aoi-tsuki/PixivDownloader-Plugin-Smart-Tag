@@ -1,6 +1,7 @@
 package top.aoitsuki.pixivdownload.smarttag;
 
 import io.swagger.v3.oas.annotations.Operation;
+import io.swagger.v3.oas.annotations.media.Content;
 import io.swagger.v3.oas.annotations.media.Schema;
 import io.swagger.v3.oas.annotations.responses.ApiResponse;
 import io.swagger.v3.oas.annotations.responses.ApiResponses;
@@ -10,6 +11,8 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.DisposableBean;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
@@ -25,7 +28,9 @@ import top.sywyar.pixivdownload.core.work.model.WorkMetadata;
 import top.sywyar.pixivdownload.core.work.model.WorkType;
 import top.sywyar.pixivdownload.core.work.service.WorkAssetService;
 import top.sywyar.pixivdownload.core.work.service.WorkMetadataRepository;
+import top.sywyar.pixivdownload.core.web.KnownErrorCodes;
 import top.sywyar.pixivdownload.plugin.api.plugin.PluginManagedBean;
+import top.sywyar.pixivdownload.plugin.api.web.ApiErrorResponse;
 import top.sywyar.pixivdownload.plugin.api.service.ServiceAccessException;
 import top.sywyar.pixivdownload.plugin.api.task.PluginRuntimeTask;
 import top.sywyar.pixivdownload.plugin.api.task.PluginRuntimeTaskRegistrar;
@@ -70,6 +75,18 @@ import java.util.concurrent.atomic.AtomicBoolean;
 @RestController
 @PluginManagedBean
 @RequestMapping("/api/plugins/smart-tag")
+@KnownErrorCodes(status = "400", value = {"smart-tag.empty-job",
+        "smart-tag.invalid-artwork-id", "smart-tag.batch-too-large",
+        "smart-tag.bad-display-name"})
+@KnownErrorCodes(status = "404", value = {"smart-tag.artwork-not-found",
+        "smart-tag.tag-not-found", "smart-tag.job-not-found"})
+@KnownErrorCodes(status = "409", value = {"smart-tag.already-tagged",
+        "smart-tag.job-done", "smart-tag.job-not-resumable"})
+@KnownErrorCodes(status = "502", value = {"smart-tag.ai-failed"})
+@KnownErrorCodes(status = "503", value = {"smart-tag.disabled",
+        "smart-tag.plugin-stopping", "smart-tag.ai-unavailable",
+        "smart-tag.config-unverifiable", "smart-tag.provider-unavailable",
+        "smart-tag.gallery-unavailable", "smart-tag.storage-unavailable"})
 public class SmartTagController implements DisposableBean {
 
     /**
@@ -109,18 +126,17 @@ public class SmartTagController implements DisposableBean {
     /** 打标签请求：作品 id 由路径给；overwrite 缺省时取设置页的默认值。 */
     public record TagOneRequest(
             @JsonDeserialize(using = ExactBoolean.class)
-            @Schema(description = "是否覆盖已有 AI 标签；缺省取设置页默认值")
+            @Schema(description = "Overwrite existing AI tags; defaults to the settings value")
             Boolean overwrite) {
     }
 
     /** 批量打标签请求：作品 id 列表 + 是否覆盖已有标签（缺省取设置默认值）。 */
     public record StartJobRequest(
             @JsonDeserialize(contentUsing = ExactInteger.class)
-            @Schema(description = "作品 id 列表，只接受 JSON 整数；"
-                    + "个数不超过设置页的批量大小（1–50）")
+            @Schema(description = "Error response")
             List<@NotNull @Positive Long> artworkIds,
             @JsonDeserialize(using = ExactBoolean.class)
-            @Schema(description = "是否覆盖已有 AI 标签；缺省取设置页默认值")
+            @Schema(description = "Overwrite existing AI tags; defaults to the settings value")
             Boolean overwrite) {
     }
 
@@ -173,6 +189,25 @@ public class SmartTagController implements DisposableBean {
         }
     }
 
+    /**
+     * 按任务协调状态更新的条纹锁：取消、恢复、完成共享同一把锁，
+     * 迟到的取消不会把已完成任务的检查点回退。
+     */
+    private final Object[] jobStripes = new Object[64];
+
+    {
+        for (int i = 0; i < jobStripes.length; i++) {
+            jobStripes[i] = new Object();
+        }
+    }
+
+    private Object jobStateLock(String jobId) {
+        return jobStripes[(jobId.hashCode() & 0x7fffffff) % jobStripes.length];
+    }
+
+    /** 本进程已确认完成的任务：终态检查点不被迟到写入回退。 */
+    private final Set<String> completedJobs = ConcurrentHashMap.newKeySet();
+
     private Object artworkLock(long artworkId) {
         return artworkStripes[(int) ((artworkId ^ (artworkId >>> 16)) & 63)];
     }
@@ -213,23 +248,29 @@ public class SmartTagController implements DisposableBean {
         this.tasks = tasks;
     }
 
+    /** 业务错误转统一错误结构，保留 smart-tag.* 原因键。 */
+    @ExceptionHandler(SmartTagApiException.class)
+    public ResponseEntity<ApiErrorResponse> handleApiError(SmartTagApiException e) {
+        return e.toResponse();
+    }
+
     /** 当前生效的设置（页面打开时据此初始化覆盖勾选框；现读，热更新后即新值）。 */
     @GetMapping("/settings")
-    @Operation(summary = "当前生效的智能标签设置")
+    @Operation(summary = "Current smart-tag settings")
     public SmartTagSettings settings() {
         return properties.snapshot();
     }
 
     private void requireEnabled() {
         if (!properties.snapshot().enabled()) {
-            throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE,
+            throw new SmartTagApiException(HttpStatus.SERVICE_UNAVAILABLE,
                     "smart-tag.disabled");
         }
     }
 
     private void requireNotStopping() {
         if (stopping) {
-            throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE,
+            throw new SmartTagApiException(HttpStatus.SERVICE_UNAVAILABLE,
                     "smart-tag.plugin-stopping");
         }
     }
@@ -240,10 +281,10 @@ public class SmartTagController implements DisposableBean {
 
     /** 列出一件作品上的 AI / 人工标签。 */
     @GetMapping("/tags")
-    @Operation(summary = "列出一件作品上的智能标签")
+    @Operation(summary = "List smart tags on an artwork")
     @ApiResponses({
-            @ApiResponse(responseCode = "200", description = "标签列表"),
-            @ApiResponse(responseCode = "503", description = "私有库不可用")})
+            @ApiResponse(responseCode = "200", useReturnTypeSchema = true, description = "Tag list"),
+            @ApiResponse(responseCode = "503", content = @Content(mediaType = "application/json", schema = @Schema(implementation = ApiErrorResponse.Basic.class)), description = "Plugin storage unavailable")})
     public List<SmartTagStore.ArtworkTag> tagsForArtwork(@RequestParam("artworkId") long artworkId) {
         try {
             return store.tagsForArtwork(artworkId);
@@ -254,7 +295,7 @@ public class SmartTagController implements DisposableBean {
 
     /** 列出标签词表（供管理页与智能收藏夹的筛选器用）。 */
     @GetMapping("/tags/vocabulary")
-    @Operation(summary = "列出标签词表（归一化名称与当前显示名）")
+    @Operation(summary = "List tag vocabulary")
     public List<SmartTagStore.SmartTag> vocabulary() {
         try {
             return store.listTags();
@@ -269,18 +310,18 @@ public class SmartTagController implements DisposableBean {
      * {@code overwrite=false} 时返回 409，不静默覆盖。
      */
     @PostMapping("/artworks/{artworkId}/tag")
-    @Operation(summary = "给一件作品打 AI 标签")
+    @Operation(summary = "Tag one artwork with AI")
     @ApiResponses({
-            @ApiResponse(responseCode = "200", description = "打标签完成"),
-            @ApiResponse(responseCode = "400", description = "请求不合法"),
-            @ApiResponse(responseCode = "404",
-                    description = "作品不存在（smart-tag.artwork-not-found）"),
-            @ApiResponse(responseCode = "409",
-                    description = "已有标签且未要求覆盖（smart-tag.already-tagged）"),
-            @ApiResponse(responseCode = "502",
-                    description = "AI 调用失败或返回无效（smart-tag.ai-failed 等）"),
-            @ApiResponse(responseCode = "503",
-                    description = "插件已禁用、画廊 / 提供者 / 私有库不可用")})
+            @ApiResponse(responseCode = "200", useReturnTypeSchema = true, description = "Tagging completed"),
+            @ApiResponse(responseCode = "400", content = @Content(mediaType = "application/json", schema = @Schema(implementation = ApiErrorResponse.Basic.class)), description = "Invalid request"),
+            @ApiResponse(responseCode = "404", content = @Content(mediaType = "application/json", schema = @Schema(implementation = ApiErrorResponse.Basic.class)),
+                    description = "Error response"),
+            @ApiResponse(responseCode = "409", content = @Content(mediaType = "application/json", schema = @Schema(implementation = ApiErrorResponse.Basic.class)),
+                    description = "Error response"),
+            @ApiResponse(responseCode = "502", content = @Content(mediaType = "application/json", schema = @Schema(implementation = ApiErrorResponse.Basic.class)),
+                    description = "Error response"),
+            @ApiResponse(responseCode = "503", content = @Content(mediaType = "application/json", schema = @Schema(implementation = ApiErrorResponse.Basic.class)),
+                    description = "Error response")})
     public TagOneResponse tagOne(@PathVariable("artworkId") long artworkId,
                                  @RequestBody(required = false) TagOneRequest request) {
         requireEnabled();
@@ -290,7 +331,7 @@ public class SmartTagController implements DisposableBean {
         synchronized (artworkLock(artworkId)) {
             try {
                 if (!overwrite && !store.tagsForArtwork(artworkId).isEmpty()) {
-                    throw new ResponseStatusException(HttpStatus.CONFLICT,
+                    throw new SmartTagApiException(HttpStatus.CONFLICT,
                             "smart-tag.already-tagged");
                 }
                 var input = toInput(artworkId);
@@ -302,7 +343,7 @@ public class SmartTagController implements DisposableBean {
                         SmartTagStore.SOURCE_AI, null)) {
                     // 提交时复查发现已被其它路径打上标签：按防覆盖语义报 409，
                     // 不写第二份。业务原因保留在 reason 里，不被通用异常文案吞掉。
-                    throw new ResponseStatusException(HttpStatus.CONFLICT,
+                    throw new SmartTagApiException(HttpStatus.CONFLICT,
                             "smart-tag.already-tagged");
                 }
                 log.info("smart-tag single artwork={} overwrite={} tags={}",
@@ -313,14 +354,14 @@ public class SmartTagController implements DisposableBean {
                 throw unavailable(e);
             } catch (AiClientException | IllegalArgumentException e) {
                 // 提供者异常原文只进日志，不经响应返回。
-                log.warn("smart-tag single artwork={} ai failed", artworkId, e);
-                throw new ResponseStatusException(HttpStatus.BAD_GATEWAY,
+                log.warn("smart-tag single artwork={} ai failed type={}", artworkId, e.getClass().getSimpleName());
+                throw new SmartTagApiException(HttpStatus.BAD_GATEWAY,
                         "smart-tag.ai-failed", e);
             } catch (SmartTagAiException e) {
-                throw new ResponseStatusException(HttpStatus.BAD_GATEWAY, e.errorKey(), e);
+                throw new SmartTagApiException(HttpStatus.BAD_GATEWAY, e.errorKey(), e);
             } catch (IllegalStateException | ServiceAccessException e) {
                 // 提供者在调用期间撤回同样按服务不可用报告，不让异常裸奔成 500。
-                throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE,
+                throw new SmartTagApiException(HttpStatus.SERVICE_UNAVAILABLE,
                         e instanceof IllegalStateException
                                 ? errorKeyOf(e, "smart-tag.ai-unavailable")
                                 : "smart-tag.provider-unavailable", e);
@@ -330,25 +371,25 @@ public class SmartTagController implements DisposableBean {
 
     /** 改一个标签的显示名（不改归一化名称，不断开已有关系）。不存在返回 404。 */
     @PutMapping("/tags/{tagId}")
-    @Operation(summary = "改标签显示名")
+    @Operation(summary = "Rename a tag")
     @ApiResponses({
-            @ApiResponse(responseCode = "200", description = "改名后的词条"),
-            @ApiResponse(responseCode = "400", description = "显示名为空"),
-            @ApiResponse(responseCode = "404", description = "标签不存在")})
+            @ApiResponse(responseCode = "200", useReturnTypeSchema = true, description = "Renamed tag"),
+            @ApiResponse(responseCode = "400", content = @Content(mediaType = "application/json", schema = @Schema(implementation = ApiErrorResponse.Basic.class)), description = "Display name is empty"),
+            @ApiResponse(responseCode = "404", content = @Content(mediaType = "application/json", schema = @Schema(implementation = ApiErrorResponse.Basic.class)), description = "Tag not found")})
     public SmartTagStore.SmartTag renameTag(@PathVariable("tagId") long tagId,
                                            @RequestBody RenameTagRequest request) {
         if (request == null || request.displayName() == null
                 || request.displayName().isBlank()) {
-            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "smart-tag.bad-display-name");
+            throw new SmartTagApiException(HttpStatus.BAD_REQUEST, "smart-tag.bad-display-name");
         }
         try {
             if (store.renameTag(tagId, request.displayName().strip()) == 0) {
-                throw new ResponseStatusException(HttpStatus.NOT_FOUND, "smart-tag.tag-not-found");
+                throw new SmartTagApiException(HttpStatus.NOT_FOUND, "smart-tag.tag-not-found");
             }
             return store.listTags().stream()
                     .filter(t -> t.id() == tagId)
                     .findFirst()
-                    .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND,
+                    .orElseThrow(() -> new SmartTagApiException(HttpStatus.NOT_FOUND,
                             "smart-tag.tag-not-found"));
         } catch (SQLException e) {
             throw unavailable(e);
@@ -357,7 +398,7 @@ public class SmartTagController implements DisposableBean {
 
     /** 删一个标签：先删全部关系行，再删词表行。 */
     @DeleteMapping("/tags/{tagId}")
-    @Operation(summary = "删除标签及其全部关系")
+    @Operation(summary = "Delete a tag and its relations")
     public void deleteTag(@PathVariable("tagId") long tagId) {
         try {
             store.deleteTag(tagId);
@@ -368,7 +409,7 @@ public class SmartTagController implements DisposableBean {
 
     /** 清掉一件作品上的全部 AI / 人工标签关系（词表保留）。 */
     @DeleteMapping("/artworks/{artworkId}/tags")
-    @Operation(summary = "清掉一件作品上的全部智能标签关系")
+    @Operation(summary = "Clear all smart tags on an artwork")
     public void deleteArtworkTags(@PathVariable("artworkId") long artworkId) {
         try {
             store.deleteArtworkTags(artworkId);
@@ -384,31 +425,30 @@ public class SmartTagController implements DisposableBean {
      * failed，不静默跳过。
      */
     @PostMapping("/jobs")
-    @Operation(summary = "启动批量打标签任务（受理时固定 AI 配置指纹）")
+    @Operation(summary = "Start a batch tagging job")
     @ApiResponses({
-            @ApiResponse(responseCode = "200",
-                    description = "已受理；status 为 running，或 paused（配置不可验证 / 队列已满，"
-                            + "可用 resume 在明确确认后继续）"),
-            @ApiResponse(responseCode = "400",
-                    description = "作品 id 为空、非整数、非正或超过批量大小"),
-            @ApiResponse(responseCode = "503",
-                    description = "插件已禁用、正在停止或私有库不可用")})
+            @ApiResponse(responseCode = "200", useReturnTypeSchema = true,
+                    description = "Error response"),
+            @ApiResponse(responseCode = "400", content = @Content(mediaType = "application/json", schema = @Schema(implementation = ApiErrorResponse.Basic.class)),
+                    description = "Error response"),
+            @ApiResponse(responseCode = "503", content = @Content(mediaType = "application/json", schema = @Schema(implementation = ApiErrorResponse.Basic.class)),
+                    description = "Error response")})
     public JobAccepted startJob(@RequestBody StartJobRequest request) {
         requireEnabled();
         requireNotStopping();
         if (request == null || request.artworkIds() == null || request.artworkIds().isEmpty()) {
-            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "smart-tag.empty-job");
+            throw new SmartTagApiException(HttpStatus.BAD_REQUEST, "smart-tag.empty-job");
         }
         // 受理时校验 id：null 会让 List.copyOf 抛 NPE 裸奔 500，非正 id
         // 会被受理后跑到该件才失败、整批停在中间；都在这里 400 拒绝。
         // 小数 id 已在反序列化边界被 ExactInteger 整批拒绝。
         if (request.artworkIds().stream().anyMatch(id -> id == null || id <= 0)) {
-            throw new ResponseStatusException(HttpStatus.BAD_REQUEST,
+            throw new SmartTagApiException(HttpStatus.BAD_REQUEST,
                     "smart-tag.invalid-artwork-id");
         }
         var ids = List.copyOf(new LinkedHashSet<>(request.artworkIds()));
         if (ids.size() > properties.snapshot().batchSize()) {
-            throw new ResponseStatusException(HttpStatus.BAD_REQUEST,
+            throw new SmartTagApiException(HttpStatus.BAD_REQUEST,
                     "smart-tag.batch-too-large");
         }
         // 受理阶段就固定配置身份并持久化：排队期间改了 AI 接口 / 模型，
@@ -417,7 +457,7 @@ public class SmartTagController implements DisposableBean {
         try {
             fingerprint = service.currentFingerprint();
         } catch (ServiceAccessException e) {
-            throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE,
+            throw new SmartTagApiException(HttpStatus.SERVICE_UNAVAILABLE,
                     "smart-tag.provider-unavailable", e);
         }
         String jobId = UUID.randomUUID().toString();
@@ -439,12 +479,14 @@ public class SmartTagController implements DisposableBean {
         }
         var job = new SmartTagStore.SmartTagJob(jobId, 0L, fingerprint, "running", null,
                 System.currentTimeMillis(), ids, overwrite, 0);
+        runningJobs.add(jobId);
         try {
             store.saveJobCheckpoint(job);
         } catch (SQLException e) {
+            runningJobs.remove(jobId);
             throw unavailable(e);
         }
-        String status = submit(job, fingerprint);
+        String status = enqueue(job, fingerprint);
         log.info("smart-tag job {} accepted status={} artworks={} overwrite={}",
                 jobId, status, ids.size(), overwrite);
         return new JobAccepted(jobId, status);
@@ -458,13 +500,13 @@ public class SmartTagController implements DisposableBean {
      * 在恢复受理时固定当前配置指纹并持久化，之后仍按该指纹校验。
      */
     @PostMapping("/jobs/{jobId}/resume")
-    @Operation(summary = "恢复未完成的批量任务")
+    @Operation(summary = "Resume an unfinished batch job")
     @ApiResponses({
-            @ApiResponse(responseCode = "200", description = "已恢复执行（或已在执行）"),
-            @ApiResponse(responseCode = "404", description = "任务不存在"),
-            @ApiResponse(responseCode = "409", description = "任务已完成或不可恢复"),
-            @ApiResponse(responseCode = "503",
-                    description = "插件已禁用、正在停止、配置仍不可验证或私有库不可用")})
+            @ApiResponse(responseCode = "200", useReturnTypeSchema = true, description = "Resumed (or already running)"),
+            @ApiResponse(responseCode = "404", content = @Content(mediaType = "application/json", schema = @Schema(implementation = ApiErrorResponse.Basic.class)), description = "Job not found"),
+            @ApiResponse(responseCode = "409", content = @Content(mediaType = "application/json", schema = @Schema(implementation = ApiErrorResponse.Basic.class)), description = "Job completed or not resumable"),
+            @ApiResponse(responseCode = "503", content = @Content(mediaType = "application/json", schema = @Schema(implementation = ApiErrorResponse.Basic.class)),
+                    description = "Error response")})
     public JobAccepted resumeJob(@PathVariable("jobId") String jobId) {
         requireEnabled();
         requireNotStopping();
@@ -486,11 +528,11 @@ public class SmartTagController implements DisposableBean {
                 try {
                     fingerprint = service.currentFingerprint();
                 } catch (ServiceAccessException e) {
-                    throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE,
+                    throw new SmartTagApiException(HttpStatus.SERVICE_UNAVAILABLE,
                             "smart-tag.provider-unavailable", e);
                 }
                 if (fingerprint == null) {
-                    throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE,
+                    throw new SmartTagApiException(HttpStatus.SERVICE_UNAVAILABLE,
                             "smart-tag.config-unverifiable");
                 }
             }
@@ -521,41 +563,52 @@ public class SmartTagController implements DisposableBean {
      * 不在本进程执行（已终态或重启遗留）的任务直接落 paused。
      */
     @PostMapping("/jobs/{jobId}/cancel")
-    @Operation(summary = "取消批量任务（保留检查点，可恢复）")
+    @Operation(summary = "Cancel a batch job (checkpoint kept)")
     @ApiResponses({
-            @ApiResponse(responseCode = "200", description = "取消已受理"),
-            @ApiResponse(responseCode = "404", description = "任务不存在"),
-            @ApiResponse(responseCode = "409", description = "任务已完成")})
+            @ApiResponse(responseCode = "200", useReturnTypeSchema = true, description = "Cancellation accepted"),
+            @ApiResponse(responseCode = "404", content = @Content(mediaType = "application/json", schema = @Schema(implementation = ApiErrorResponse.Basic.class)), description = "Job not found"),
+            @ApiResponse(responseCode = "409", content = @Content(mediaType = "application/json", schema = @Schema(implementation = ApiErrorResponse.Basic.class)), description = "Job already completed")})
     public JobAccepted cancelJob(@PathVariable("jobId") String jobId) {
-        var job = loadJobOr404(jobId);
-        if ("done".equals(job.status())) {
-            throw new ResponseStatusException(HttpStatus.CONFLICT, "smart-tag.job-done");
+        // 与恢复 / 完成共享任务状态锁并在锁内重读检查点：等待期间任务
+        // 已完成时返回 409，不把旧进度写回；已 failed / paused 的任务
+        // 保留原有诊断，不被取消覆盖。
+        synchronized (jobStateLock(jobId)) {
+            var job = loadJobOr404(jobId);
+            if ("done".equals(job.status()) || completedJobs.contains(jobId)) {
+                throw new SmartTagApiException(HttpStatus.CONFLICT,
+                        "smart-tag.job-done");
+            }
+            if ("failed".equals(job.status()) || "paused".equals(job.status())) {
+                return new JobAccepted(jobId, job.status());
+            }
+            cancelledJobs.add(jobId);
+            // 先取齐宿主登记与 Future 再取消：先取消宿主登记句柄，
+            // 再取消 Future 并从执行器队列移除，避免登记残留与
+            // 已取消任务继续占队列槽位造成虚假 queue-full。
+            var registered = registeredTasks.get(jobId);
+            var future = jobFutures.get(jobId);
+            if (registered != null) {
+                registered.cancel();
+            }
+            if (future != null) {
+                future.cancel(false);
+                jobs.remove(future);
+            }
+            if (!runningJobs.contains(jobId)) {
+                checkpoint(job, job.nextIndex(), job.fingerprint(), "paused",
+                        "smart-tag.cancelled", job.cursorArtworkId());
+                cancelledJobs.remove(jobId);
+            }
+            log.info("smart-tag job {} cancel requested", jobId);
+            return new JobAccepted(jobId, "paused");
         }
-        cancelledJobs.add(jobId);
-        var future = jobFutures.get(jobId);
-        if (future != null) {
-            // 排队未开始时 FutureTask.cancel 会走 JobTask 的取消落盘；
-            // 执行中不中断推理线程，由任务在提交前检查取消标记。
-            future.cancel(false);
-        }
-        var registered = registeredTasks.get(jobId);
-        if (registered != null) {
-            registered.cancel();
-        }
-        if (!runningJobs.contains(jobId)) {
-            checkpoint(job, job.nextIndex(), job.fingerprint(), "paused",
-                    "smart-tag.cancelled", job.cursorArtworkId());
-            cancelledJobs.remove(jobId);
-        }
-        log.info("smart-tag job {} cancel requested", jobId);
-        return new JobAccepted(jobId, "paused");
     }
 
     private SmartTagStore.SmartTagJob loadJobOr404(String jobId) {
         try {
             var job = store.loadJob(jobId);
             if (job == null) {
-                throw new ResponseStatusException(HttpStatus.NOT_FOUND, "smart-tag.job-not-found");
+                throw new SmartTagApiException(HttpStatus.NOT_FOUND, "smart-tag.job-not-found");
             }
             return job;
         } catch (SQLException e) {
@@ -565,24 +618,24 @@ public class SmartTagController implements DisposableBean {
 
     private static void requireResumable(SmartTagStore.SmartTagJob job) {
         if ("done".equals(job.status())) {
-            throw new ResponseStatusException(HttpStatus.CONFLICT, "smart-tag.job-done");
+            throw new SmartTagApiException(HttpStatus.CONFLICT, "smart-tag.job-done");
         }
         if (job.artworkIds().isEmpty()) {
-            throw new ResponseStatusException(HttpStatus.CONFLICT, "smart-tag.job-not-resumable");
+            throw new SmartTagApiException(HttpStatus.CONFLICT, "smart-tag.job-not-resumable");
         }
     }
 
     /** 查批量任务进度 / 检查点：没有该任务返回 404。 */
     @GetMapping("/jobs/{jobId}")
-    @Operation(summary = "查批量任务进度 / 检查点")
+    @Operation(summary = "Get batch job progress / checkpoint")
     @ApiResponses({
-            @ApiResponse(responseCode = "200", description = "任务状态与检查点"),
-            @ApiResponse(responseCode = "404", description = "任务不存在")})
+            @ApiResponse(responseCode = "200", useReturnTypeSchema = true, description = "Job status and checkpoint"),
+            @ApiResponse(responseCode = "404", content = @Content(mediaType = "application/json", schema = @Schema(implementation = ApiErrorResponse.Basic.class)), description = "Job not found")})
     public SmartTagStore.SmartTagJob jobStatus(@PathVariable("jobId") String jobId) {
         try {
             var job = store.loadJob(jobId);
             if (job == null) {
-                throw new ResponseStatusException(HttpStatus.NOT_FOUND, "smart-tag.job-not-found");
+                throw new SmartTagApiException(HttpStatus.NOT_FOUND, "smart-tag.job-not-found");
             }
             String checkpointError = checkpointErrors.get(jobId);
             if (checkpointError == null && runningJobs.contains(jobId)
@@ -592,6 +645,19 @@ public class SmartTagController implements DisposableBean {
                 return new SmartTagStore.SmartTagJob(job.jobId(), job.cursorArtworkId(),
                         job.fingerprint(), "running", null, job.updatedAt(),
                         job.artworkIds(), job.overwrite(), job.nextIndex());
+            }
+            if (checkpointError == null && "running".equals(job.status())
+                    && !runningJobs.contains(jobId)) {
+                // 持久 running 但本进程没有执行者：检查点写入失败后
+                // 重启、或旧实例遗留。明确标为中断并尽量落盘，
+                // 不再假装正在运行；恢复可能重复调用模型，页面会提示。
+                var interrupted = new SmartTagStore.SmartTagJob(job.jobId(),
+                        job.cursorArtworkId(), job.fingerprint(), "paused",
+                        "smart-tag.interrupted", System.currentTimeMillis(),
+                        job.artworkIds(), job.overwrite(), job.nextIndex());
+                checkpoint(job, job.nextIndex(), job.fingerprint(), "paused",
+                        "smart-tag.interrupted", job.cursorArtworkId());
+                return interrupted;
             }
             if (checkpointError != null && "running".equals(job.status())) {
                 // 检查点写失败后任务已停止推进，但库里仍是旧 running；
@@ -767,6 +833,16 @@ public class SmartTagController implements DisposableBean {
                         return;
                     }
                     synchronized (artworkLock(artworkId)) {
+                        // 等待作品锁期间可能已被取消 / 关闭开关：取得锁后、
+                        // 准备媒体前先复查，不再向模型发送这件作品。
+                        String lockStop = pauseReason(jobId);
+                        if (lockStop != null) {
+                            checkpoint(job, index, fingerprint, "paused",
+                                    lockStop, cursor);
+                            log.info("smart-tag job {} paused {} after artwork lock",
+                                    jobId, lockStop);
+                            return;
+                        }
                         if (!overwrite && !store.tagsForArtwork(artworkId).isEmpty()) {
                             cursor = artworkId;
                             if (!checkpoint(job, index + 1, fingerprint, "running",
@@ -776,10 +852,19 @@ public class SmartTagController implements DisposableBean {
                             continue;
                         }
                         var input = toInput(artworkId);
+                        // 媒体准备完成后、实际模型调用前再复查一次。
+                        String preCallStop = pauseReason(jobId);
+                        if (preCallStop != null) {
+                            checkpoint(job, index, fingerprint, "paused",
+                                    preCallStop, cursor);
+                            log.info("smart-tag job {} paused {} before model call",
+                                    jobId, preCallStop);
+                            return;
+                        }
                         var result = session.tagOne(input);
                         inferenceDoneUncommitted = true;
-                        // 推理期间被取消 / 插件停止：不提交结果，保留检查点。
-                        String lateStop = stopReason(jobId);
+                        // 推理期间被取消 / 关闭开关 / 插件停止：不提交结果。
+                        String lateStop = pauseReason(jobId);
                         if (lateStop != null) {
                             checkpoint(job, index, fingerprint, "paused",
                                     lateStop, cursor);
@@ -795,16 +880,26 @@ public class SmartTagController implements DisposableBean {
                                 System.currentTimeMillis(), artworkIds, overwrite,
                                 index + 1);
                         try {
-                            store.commitBatchResult(artworkId, result, overwrite,
-                                    fingerprint, progress);
+                            synchronized (jobStateLock(jobId)) {
+                                String commitStop = pauseReason(jobId);
+                                if (commitStop != null) {
+                                    checkpoint(job, index, fingerprint, "paused",
+                                            commitStop, cursor);
+                                    log.info("smart-tag job {} paused {} before commit",
+                                            jobId, commitStop);
+                                    return;
+                                }
+                                store.commitBatchResult(artworkId, result, overwrite,
+                                        fingerprint, progress);
+                            }
                             checkpointErrors.remove(jobId);
                             inferenceDoneUncommitted = false;
                         } catch (SQLException e) {
                             // 推理已执行、本地未提交：独立再试一次把不确定
                             // 状态持久化（指纹已在受理时落库，重启后仍可查）；
                             // 写不进去时内存记录兜底供本进程查询。
-                            log.warn("smart-tag job {} result commit failed artwork={}",
-                                    jobId, artworkId, e);
+                            log.warn("smart-tag job {} result commit failed artwork={} type={}",
+                                    jobId, artworkId, e.getClass().getSimpleName());
                             if (!checkpoint(job, index, fingerprint, "failed",
                                     "smart-tag.result-uncertain", cursor)) {
                                 checkpointErrors.put(jobId,
@@ -841,7 +936,8 @@ public class SmartTagController implements DisposableBean {
                     String reason = configChanged
                             ? "smart-tag.config-changed" : "smart-tag.ai-failed";
                     // 提供者异常原文只进日志，持久化与查询只给固定原因键。
-                    log.warn("smart-tag job {} ai failed artwork={}", jobId, artworkId, e);
+                    log.warn("smart-tag job {} ai failed artwork={} type={}",
+                            jobId, artworkId, e.getClass().getSimpleName());
                     checkpoint(job, index, fingerprint,
                             configChanged ? "paused" : "failed", reason, cursor);
                     return;
@@ -849,14 +945,14 @@ public class SmartTagController implements DisposableBean {
                     checkpoint(job, index, fingerprint, "failed", e.errorKey(), cursor);
                     return;
                 } catch (IllegalArgumentException e) {
-                    log.warn("smart-tag job {} bad ai result artwork={}",
-                            jobId, artworkId, e);
+                    log.warn("smart-tag job {} bad ai result artwork={} type={}",
+                            jobId, artworkId, e.getClass().getSimpleName());
                     checkpoint(job, index, fingerprint, "failed",
                             "smart-tag.bad-ai-result", cursor);
                     return;
                 } catch (SQLException e) {
-                    log.warn("smart-tag job {} storage failed artwork={}",
-                            jobId, artworkId, e);
+                    log.warn("smart-tag job {} storage failed artwork={} type={}",
+                            jobId, artworkId, e.getClass().getSimpleName());
                     String reason = inferenceDoneUncommitted
                             ? "smart-tag.result-uncertain"
                             : "smart-tag.storage-unavailable";
@@ -866,15 +962,21 @@ public class SmartTagController implements DisposableBean {
                     return;
                 }
             }
-            checkpoint(job, index, fingerprint, "done", null, cursor);
-            log.info("smart-tag job {} done total={}", jobId, artworkIds.size());
+            if (checkpoint(job, index, fingerprint, "done", null, cursor)
+                    && completedJobs.contains(jobId)) {
+                log.info("smart-tag job {} done total={}", jobId, artworkIds.size());
+            } else {
+                log.info("smart-tag job {} final checkpoint not done total={}",
+                        jobId, artworkIds.size());
+            }
         } catch (Throwable unexpected) {
             if (unexpected instanceof VirtualMachineError
                     || unexpected instanceof ThreadDeath) {
                 throw (Error) unexpected;
             }
             // 兜底异常边界：任何未预期错误都落终态，不留永久 running。
-            log.error("smart-tag job {} unexpected failure", jobId, unexpected);
+            log.error("smart-tag job {} unexpected failure type={}",
+                    jobId, unexpected.getClass().getSimpleName());
             String reason = inferenceDoneUncommitted
                     ? "smart-tag.result-uncertain" : "smart-tag.internal-error";
             if (!checkpoint(job, index, fingerprint, "failed", reason, cursor)) {
@@ -897,6 +999,15 @@ public class SmartTagController implements DisposableBean {
             return "smart-tag.plugin-stopping";
         }
         return null;
+    }
+
+    /** 暂停原因：取消 / 停机优先，其次启用开关关闭。 */
+    private String pauseReason(String jobId) {
+        String stop = stopReason(jobId);
+        if (stop != null) {
+            return stop;
+        }
+        return properties.snapshot().enabled() ? null : "smart-tag.disabled";
     }
 
     private static boolean isConfigKey(String message) {
@@ -924,15 +1035,33 @@ public class SmartTagController implements DisposableBean {
      */
     private boolean checkpoint(SmartTagStore.SmartTagJob job, int nextIndex, String fingerprint,
                                String status, String error, long cursor) {
-        try {
-            store.saveJobCheckpoint(new SmartTagStore.SmartTagJob(job.jobId(), cursor,
-                    fingerprint, status, error, System.currentTimeMillis(),
-                    job.artworkIds(), job.overwrite(), nextIndex));
-            checkpointErrors.remove(job.jobId());
-            return true;
-        } catch (SQLException e) {
-            checkpointErrors.put(job.jobId(), "smart-tag.checkpoint-failed");
-            return false;
+        synchronized (jobStateLock(job.jobId())) {
+            if (completedJobs.contains(job.jobId()) && !"done".equals(status)) {
+                // 终态不回退：迟到的取消 / 暂停写入不能覆盖已完成检查点。
+                return false;
+            }
+            if ("done".equals(status) && cancelledJobs.contains(job.jobId())) {
+                status = "paused";
+                error = "smart-tag.cancelled";
+            }
+            try {
+                store.saveJobCheckpoint(new SmartTagStore.SmartTagJob(job.jobId(), cursor,
+                        fingerprint, status, error, System.currentTimeMillis(),
+                        job.artworkIds(), job.overwrite(), nextIndex));
+                if ("done".equals(status)) {
+                    completedJobs.add(job.jobId());
+                    checkpointErrors.remove(job.jobId());
+                } else if ("failed".equals(status) || "paused".equals(status)) {
+                    // 终态 / 暂停原因已持久化，内存诊断记录及时回收。
+                    checkpointErrors.remove(job.jobId());
+                }
+                return true;
+            } catch (SQLException e) {
+                checkpointErrors.put(job.jobId(),
+                        error != null && error.startsWith("smart-tag.")
+                                ? error : "smart-tag.checkpoint-failed");
+                return false;
+            }
         }
     }
 
@@ -957,11 +1086,14 @@ public class SmartTagController implements DisposableBean {
         // Future 取消走 onCancelledBeforeStart 落 paused；执行中的
         // 任务在提交前 / 下一件开始前检查 stopping 自行落 paused，
         // 不把结果提交到已关闭的私库、也不与新实例重复推理。
-        for (var future : jobFutures.values()) {
-            future.cancel(false);
-        }
-        for (var registered : registeredTasks.values()) {
+        var registeredSnapshot = new ArrayList<>(registeredTasks.values());
+        var futureSnapshot = new ArrayList<>(jobFutures.values());
+        for (var registered : registeredSnapshot) {
             registered.cancel();
+        }
+        for (var future : futureSnapshot) {
+            future.cancel(false);
+            jobs.remove(future);
         }
         // shutdownNow 返回已受理但从未开始的排队 Future：逐个取消，
         // 落盘逻辑与上面同一条路径（claimed 保证只落一次）。
@@ -996,11 +1128,11 @@ public class SmartTagController implements DisposableBean {
     /** 从画廊元数据拼打标签输入；作品不存在时 404。多模态可用时带上第一页图片。 */
     private SmartTagService.SmartTagInput toInput(long artworkId) {
         if (metadata == null) {
-            throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE,
+            throw new SmartTagApiException(HttpStatus.SERVICE_UNAVAILABLE,
                     "smart-tag.gallery-unavailable");
         }
         WorkMetadata meta = metadata.find(WorkType.ARTWORK, artworkId)
-                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND,
+                .orElseThrow(() -> new SmartTagApiException(HttpStatus.NOT_FOUND,
                         "smart-tag.artwork-not-found"));
         return new SmartTagService.SmartTagInput(
                 artworkId,
@@ -1058,7 +1190,7 @@ public class SmartTagController implements DisposableBean {
     }
 
     private static ResponseStatusException unavailable(SQLException e) {
-        return new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE,
+        return new SmartTagApiException(HttpStatus.SERVICE_UNAVAILABLE,
                 "smart-tag.storage-unavailable", e);
     }
 }

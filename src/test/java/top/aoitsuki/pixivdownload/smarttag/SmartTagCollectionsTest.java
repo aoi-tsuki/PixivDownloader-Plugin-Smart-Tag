@@ -141,7 +141,6 @@ class SmartTagCollectionsTest {
         db.session.queryResults.add(vocab(tagRow(10, "A")));
         db.session.queryResults.add(artworkRows(1, 2));
         db.session.queryResults.add(List.of());
-        db.session.queryResults.add(List.of());
         db.session.queryResults.add(vocab(tagRow(11, "B")));
         db.session.queryResults.add(artworkRows(2, 3));
         var page = collections(db, works).search(

@@ -120,13 +120,18 @@ public final class SmartTagCollections {
                 filter.sort(), filter.order(), null, null, filter.r18(), filter.ai(),
                 null, null, null, null, null,
                 authorIds, null, null, null, null, null);
-        if (!filter.hasSmartTagFilter()) {
+        if (!filter.hasSmartTagFilter()
+                || (match.include() == null && match.exclude().isEmpty())) {
+            // 没有实际约束（如只排除不存在的标签）：直接用画廊分页，
+            // 不扫描整座画廊。
             return works.search(query);
         }
-        // 有 AI 标签条件：分页扫描画廊匹配（每页 100 件），边扫边按
-        // include / exclude 求集，只保留命中项，不一次性物化全部作品；
-        // 总数仍精确（扫完才知道），内存占用与命中数成正比。
-        var matched = new ArrayList<WorkSummary>();
+        // 有实际 AI 标签约束：分页扫描画廊（每页 100 件），累计命中
+        // 总数、只收集当前页内容，不保留全部命中对象。
+        long from = (long) filter.page() * filter.size();
+        long to = from + filter.size();
+        var pageContent = new ArrayList<WorkSummary>();
+        long total = 0;
         for (int scanPage = 0; ; scanPage++) {
             var scanQuery = new WorkQuery(WorkType.ARTWORK, scanPage, 100,
                     filter.sort(), filter.order(), null, null, filter.r18(), filter.ai(),
@@ -136,7 +141,10 @@ public final class SmartTagCollections {
             for (var work : chunk.content()) {
                 if ((match.include() == null || match.include().contains(work.workId()))
                         && !match.exclude().contains(work.workId())) {
-                    matched.add(work);
+                    if (total >= from && total < to) {
+                        pageContent.add(work);
+                    }
+                    total++;
                 }
             }
             if (chunk.content().size() < 100
@@ -144,12 +152,9 @@ public final class SmartTagCollections {
                 break;
             }
         }
-        int total = matched.size();
-        int totalPages = total == 0 ? 0 : (total + filter.size() - 1) / filter.size();
-        // page 只钳下限，page * size 用 long 算，避免大 page 时 int 溢出成负数。
-        int from = (int) Math.min((long) filter.page() * filter.size(), total);
-        int to = Math.min(from + filter.size(), total);
-        return new PagedResult<>(matched.subList(from, to), total,
+        int totalPages = total == 0 ? 0
+                : (int) ((total + filter.size() - 1) / filter.size());
+        return new PagedResult<>(pageContent, total,
                 filter.page(), filter.size(), totalPages);
     }
 
@@ -165,11 +170,15 @@ public final class SmartTagCollections {
         }
         Set<Long> include = null;
         for (String name : filter.allTags()) {
-            Long tagId = tagIdOf(name);
-            if (tagId == null) {
+            var tagIds = tagIdsOf(name);
+            if (tagIds.isEmpty()) {
                 return new SmartTagMatch(Set.of(), Set.of());
             }
-            var ids = new HashSet<>(store.artworkIdsForTag(tagId));
+            // 同名（含改名后同显示名）多个词条取并集：命中任一即算有此标签。
+            var ids = new HashSet<Long>();
+            for (long tagId : tagIds) {
+                ids.addAll(store.artworkIdsForTag(tagId));
+            }
             include = include == null ? ids : intersect(include, ids);
             if (include.isEmpty()) {
                 return new SmartTagMatch(Set.of(), Set.of());
@@ -178,8 +187,7 @@ public final class SmartTagCollections {
         if (!filter.anyTags().isEmpty()) {
             Set<Long> any = new HashSet<>();
             for (String name : filter.anyTags()) {
-                Long tagId = tagIdOf(name);
-                if (tagId != null) {
+                for (long tagId : tagIdsOf(name)) {
                     any.addAll(store.artworkIdsForTag(tagId));
                 }
             }
@@ -190,8 +198,7 @@ public final class SmartTagCollections {
         }
         Set<Long> exclude = new HashSet<>();
         for (String name : filter.notTags()) {
-            Long tagId = tagIdOf(name);
-            if (tagId != null) {
+            for (long tagId : tagIdsOf(name)) {
                 exclude.addAll(store.artworkIdsForTag(tagId));
             }
         }
@@ -199,15 +206,12 @@ public final class SmartTagCollections {
     }
 
     /**
-     * 按名称取词条 id：先按归一化名称精确查，查不到再按当前显示名查——
-     * 标签改名后按新显示名（页面上看到的名字）也能筛到，不必知道原始名称。
+     * 按名称取全部匹配词条 id（归一化名称或当前显示名，Unicode 归一化）：
+     * 标签改名后按新显示名也能筛到；重名时全部返回、取并集。
      */
-    private Long tagIdOf(String name) throws SQLException {
-        var tag = store.findTagByNormalizedName(SmartTagStore.normalize(name));
-        if (tag == null) {
-            tag = store.findTagByDisplayName(name);
-        }
-        return tag == null ? null : tag.id();
+    private List<Long> tagIdsOf(String name) throws SQLException {
+        return store.findTagsByName(name).stream()
+                .map(SmartTagStore.SmartTag::id).toList();
     }
 
     /** 作者名解析成 id（画廊 authors() 按名精确匹配，忽略大小写）；无作者条件返回 null。 */
