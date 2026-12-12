@@ -1,5 +1,13 @@
 package top.aoitsuki.pixivdownload.smarttag;
 
+import io.swagger.v3.oas.annotations.Operation;
+import io.swagger.v3.oas.annotations.media.Schema;
+import io.swagger.v3.oas.annotations.responses.ApiResponse;
+import io.swagger.v3.oas.annotations.responses.ApiResponses;
+import jakarta.validation.constraints.NotNull;
+import jakarta.validation.constraints.Positive;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.DisposableBean;
 import org.springframework.http.HttpStatus;
 import org.springframework.web.bind.annotation.DeleteMapping;
@@ -19,6 +27,13 @@ import top.sywyar.pixivdownload.core.work.service.WorkAssetService;
 import top.sywyar.pixivdownload.core.work.service.WorkMetadataRepository;
 import top.sywyar.pixivdownload.plugin.api.plugin.PluginManagedBean;
 import top.sywyar.pixivdownload.plugin.api.service.ServiceAccessException;
+import top.sywyar.pixivdownload.plugin.api.task.PluginRuntimeTask;
+import top.sywyar.pixivdownload.plugin.api.task.PluginRuntimeTaskRegistrar;
+import tools.jackson.core.JsonParser;
+import tools.jackson.core.JsonToken;
+import tools.jackson.databind.DeserializationContext;
+import tools.jackson.databind.ValueDeserializer;
+import tools.jackson.databind.annotation.JsonDeserialize;
 
 import java.io.IOException;
 import java.nio.file.Files;
@@ -29,11 +44,13 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.Set;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * 智能标签的管理端控制器（宿主 Spring 子上下文里的 Bean）。
@@ -55,12 +72,56 @@ import java.util.concurrent.TimeUnit;
 @RequestMapping("/api/plugins/smart-tag")
 public class SmartTagController implements DisposableBean {
 
+    /**
+     * 作品 id 只接受 JSON 整数：默认绑定会把 {@code 42.5} 截断成 42，
+     * 结果给另一件作品发图片、覆盖它的标签。非整数在反序列化边界整批
+     * 拒绝，不创建任务、不调用模型、不修改旧标签。
+     */
+    public static final class ExactInteger extends ValueDeserializer<Long> {
+        @Override
+        public Long deserialize(JsonParser parser, DeserializationContext context) {
+            if (!parser.hasToken(JsonToken.VALUE_NUMBER_INT)) {
+                return context.reportInputMismatch(Long.class,
+                        "artwork id must be a JSON integer");
+            }
+            return parser.getLongValue();
+        }
+    }
+
+    /** overwrite 只接受 JSON 布尔值：数字 / 字符串不强制转换成 true。 */
+    public static final class ExactBoolean extends ValueDeserializer<Boolean> {
+        @Override
+        public Boolean deserialize(JsonParser parser, DeserializationContext context) {
+            if (parser.hasToken(JsonToken.VALUE_TRUE)) {
+                return Boolean.TRUE;
+            }
+            if (parser.hasToken(JsonToken.VALUE_FALSE)) {
+                return Boolean.FALSE;
+            }
+            if (parser.hasToken(JsonToken.VALUE_NULL)) {
+                return null;
+            }
+            return context.reportInputMismatch(Boolean.class,
+                    "overwrite must be a JSON boolean");
+        }
+    }
+
     /** 打标签请求：作品 id 由路径给；overwrite 缺省时取设置页的默认值。 */
-    public record TagOneRequest(Boolean overwrite) {
+    public record TagOneRequest(
+            @JsonDeserialize(using = ExactBoolean.class)
+            @Schema(description = "是否覆盖已有 AI 标签；缺省取设置页默认值")
+            Boolean overwrite) {
     }
 
     /** 批量打标签请求：作品 id 列表 + 是否覆盖已有标签（缺省取设置默认值）。 */
-    public record StartJobRequest(List<Long> artworkIds, Boolean overwrite) {
+    public record StartJobRequest(
+            @JsonDeserialize(contentUsing = ExactInteger.class)
+            @Schema(description = "作品 id 列表，只接受 JSON 整数；"
+                    + "个数不超过设置页的批量大小（1–50）")
+            List<@NotNull @Positive Long> artworkIds,
+            @JsonDeserialize(using = ExactBoolean.class)
+            @Schema(description = "是否覆盖已有 AI 标签；缺省取设置页默认值")
+            Boolean overwrite) {
     }
 
     /** 改标签显示名请求。 */
@@ -76,16 +137,45 @@ public class SmartTagController implements DisposableBean {
                                  String summary, double confidence) {
     }
 
+    private static final Logger log = LoggerFactory.getLogger(SmartTagController.class);
+
+    /** 批量队列上限：无界队列会让阻塞的推理后面积压任意多已受理任务。 */
+    static final int MAX_QUEUED_JOBS = 16;
+
     private final SmartTagService service;
     private final SmartTagStore store;
     private final WorkMetadataRepository metadata;
     private final WorkAssetService assets;
-    private final ExecutorService jobs = Executors.newSingleThreadExecutor(r -> {
+    private final ThreadPoolExecutor jobs = new ThreadPoolExecutor(1, 1,
+            0, TimeUnit.SECONDS, new ArrayBlockingQueue<>(MAX_QUEUED_JOBS), r -> {
         var t = new Thread(r, "smart-tag-batch");
         t.setDaemon(true);
         return t;
-    });
+    }, new ThreadPoolExecutor.AbortPolicy());
+    /** 宿主任务登记入口（子上下文提供）；缺席时退回本插件执行器直接运行。 */
+    private final PluginRuntimeTaskRegistrar tasks;
     private final Set<String> runningJobs = ConcurrentHashMap.newKeySet();
+    /** 已受理任务的宿主包装器与取消句柄，按 jobId 供取消入口与停机使用。 */
+    private final Map<String, PluginRuntimeTask> registeredTasks = new ConcurrentHashMap<>();
+    private final Map<String, FutureTask<?>> jobFutures = new ConcurrentHashMap<>();
+    /** 用户已请求取消的任务：执行线程在下一件 / 提交前据此停下。 */
+    private final Set<String> cancelledJobs = ConcurrentHashMap.newKeySet();
+    private final AtomicBoolean shutdownOnce = new AtomicBoolean();
+    /**
+     * 按作品协调执行权的条纹锁：同一作品的单件与批量打标串行执行，
+     * overwrite=false 的防覆盖检查与写入不被并发穿插。
+     */
+    private final Object[] artworkStripes = new Object[64];
+
+    {
+        for (int i = 0; i < artworkStripes.length; i++) {
+            artworkStripes[i] = new Object();
+        }
+    }
+
+    private Object artworkLock(long artworkId) {
+        return artworkStripes[(int) ((artworkId ^ (artworkId >>> 16)) & 63)];
+    }
     /**
      * 检查点写入失败的任务及其原因：持久化失败时任务停止推进，库里还留着旧的
      * running 状态，查询时用这里的原因覆盖成 failed，避免一直显示 running。
@@ -108,15 +198,24 @@ public class SmartTagController implements DisposableBean {
     public SmartTagController(SmartTagService service, SmartTagStore store,
                               WorkMetadataRepository metadata, WorkAssetService assets,
                               SmartTagProperties properties) {
+        this(service, store, metadata, assets, properties, null);
+    }
+
+    public SmartTagController(SmartTagService service, SmartTagStore store,
+                              WorkMetadataRepository metadata, WorkAssetService assets,
+                              SmartTagProperties properties,
+                              PluginRuntimeTaskRegistrar tasks) {
         this.service = service;
         this.store = store;
         this.metadata = metadata;
         this.assets = assets;
         this.properties = properties;
+        this.tasks = tasks;
     }
 
     /** 当前生效的设置（页面打开时据此初始化覆盖勾选框；现读，热更新后即新值）。 */
     @GetMapping("/settings")
+    @Operation(summary = "当前生效的智能标签设置")
     public SmartTagSettings settings() {
         return properties.snapshot();
     }
@@ -141,6 +240,10 @@ public class SmartTagController implements DisposableBean {
 
     /** 列出一件作品上的 AI / 人工标签。 */
     @GetMapping("/tags")
+    @Operation(summary = "列出一件作品上的智能标签")
+    @ApiResponses({
+            @ApiResponse(responseCode = "200", description = "标签列表"),
+            @ApiResponse(responseCode = "503", description = "私有库不可用")})
     public List<SmartTagStore.ArtworkTag> tagsForArtwork(@RequestParam("artworkId") long artworkId) {
         try {
             return store.tagsForArtwork(artworkId);
@@ -151,6 +254,7 @@ public class SmartTagController implements DisposableBean {
 
     /** 列出标签词表（供管理页与智能收藏夹的筛选器用）。 */
     @GetMapping("/tags/vocabulary")
+    @Operation(summary = "列出标签词表（归一化名称与当前显示名）")
     public List<SmartTagStore.SmartTag> vocabulary() {
         try {
             return store.listTags();
@@ -165,40 +269,72 @@ public class SmartTagController implements DisposableBean {
      * {@code overwrite=false} 时返回 409，不静默覆盖。
      */
     @PostMapping("/artworks/{artworkId}/tag")
+    @Operation(summary = "给一件作品打 AI 标签")
+    @ApiResponses({
+            @ApiResponse(responseCode = "200", description = "打标签完成"),
+            @ApiResponse(responseCode = "400", description = "请求不合法"),
+            @ApiResponse(responseCode = "404",
+                    description = "作品不存在（smart-tag.artwork-not-found）"),
+            @ApiResponse(responseCode = "409",
+                    description = "已有标签且未要求覆盖（smart-tag.already-tagged）"),
+            @ApiResponse(responseCode = "502",
+                    description = "AI 调用失败或返回无效（smart-tag.ai-failed 等）"),
+            @ApiResponse(responseCode = "503",
+                    description = "插件已禁用、画廊 / 提供者 / 私有库不可用")})
     public TagOneResponse tagOne(@PathVariable("artworkId") long artworkId,
                                  @RequestBody(required = false) TagOneRequest request) {
         requireEnabled();
         boolean overwrite = effectiveOverwrite(request == null ? null : request.overwrite());
-        try {
-            if (!overwrite && !store.tagsForArtwork(artworkId).isEmpty()) {
-                throw new ResponseStatusException(HttpStatus.CONFLICT, "smart-tag.already-tagged");
+        // 同一作品的单件与批量打标串行：防覆盖检查、推理、写入不被穿插，
+        // 两边 overwrite=false 时不会各写一份、调用两次模型。
+        synchronized (artworkLock(artworkId)) {
+            try {
+                if (!overwrite && !store.tagsForArtwork(artworkId).isEmpty()) {
+                    throw new ResponseStatusException(HttpStatus.CONFLICT,
+                            "smart-tag.already-tagged");
+                }
+                var input = toInput(artworkId);
+                var result = service.tagOne(input);
+                if (overwrite) {
+                    // 同一事务里替换 AI 标签：人工标签保留，写入失败整笔回滚。
+                    store.replaceAiResult(artworkId, result, null);
+                } else if (!store.saveResultIfAbsent(artworkId, result,
+                        SmartTagStore.SOURCE_AI, null)) {
+                    // 提交时复查发现已被其它路径打上标签：按防覆盖语义报 409，
+                    // 不写第二份。业务原因保留在 reason 里，不被通用异常文案吞掉。
+                    throw new ResponseStatusException(HttpStatus.CONFLICT,
+                            "smart-tag.already-tagged");
+                }
+                log.info("smart-tag single artwork={} overwrite={} tags={}",
+                        artworkId, overwrite, result.tags().size());
+                return new TagOneResponse(artworkId, store.tagsForArtwork(artworkId),
+                        result.summary(), result.confidence());
+            } catch (SQLException e) {
+                throw unavailable(e);
+            } catch (AiClientException | IllegalArgumentException e) {
+                // 提供者异常原文只进日志，不经响应返回。
+                log.warn("smart-tag single artwork={} ai failed", artworkId, e);
+                throw new ResponseStatusException(HttpStatus.BAD_GATEWAY,
+                        "smart-tag.ai-failed", e);
+            } catch (SmartTagAiException e) {
+                throw new ResponseStatusException(HttpStatus.BAD_GATEWAY, e.errorKey(), e);
+            } catch (IllegalStateException | ServiceAccessException e) {
+                // 提供者在调用期间撤回同样按服务不可用报告，不让异常裸奔成 500。
+                throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE,
+                        e instanceof IllegalStateException
+                                ? errorKeyOf(e, "smart-tag.ai-unavailable")
+                                : "smart-tag.provider-unavailable", e);
             }
-            var input = toInput(artworkId);
-            var result = service.tagOne(input);
-            if (overwrite) {
-                // 同一事务里替换 AI 标签：人工标签保留，写入失败整笔回滚。
-                store.replaceAiResult(artworkId, result, null);
-            } else {
-                store.saveResult(artworkId, result, SmartTagStore.SOURCE_AI, null);
-            }
-            return new TagOneResponse(artworkId, store.tagsForArtwork(artworkId),
-                    result.summary(), result.confidence());
-        } catch (SQLException e) {
-            throw unavailable(e);
-        } catch (AiClientException | IllegalArgumentException e) {
-            throw new ResponseStatusException(HttpStatus.BAD_GATEWAY, "smart-tag.ai-failed", e);
-        } catch (SmartTagAiException e) {
-            throw new ResponseStatusException(HttpStatus.BAD_GATEWAY, e.errorKey(), e);
-        } catch (IllegalStateException | ServiceAccessException e) {
-            // 提供者在调用期间撤回同样按服务不可用报告，不让异常裸奔成 500。
-            throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE,
-                    e instanceof IllegalStateException ? e.getMessage()
-                            : "smart-tag.provider-unavailable", e);
         }
     }
 
     /** 改一个标签的显示名（不改归一化名称，不断开已有关系）。不存在返回 404。 */
     @PutMapping("/tags/{tagId}")
+    @Operation(summary = "改标签显示名")
+    @ApiResponses({
+            @ApiResponse(responseCode = "200", description = "改名后的词条"),
+            @ApiResponse(responseCode = "400", description = "显示名为空"),
+            @ApiResponse(responseCode = "404", description = "标签不存在")})
     public SmartTagStore.SmartTag renameTag(@PathVariable("tagId") long tagId,
                                            @RequestBody RenameTagRequest request) {
         if (request == null || request.displayName() == null
@@ -221,6 +357,7 @@ public class SmartTagController implements DisposableBean {
 
     /** 删一个标签：先删全部关系行，再删词表行。 */
     @DeleteMapping("/tags/{tagId}")
+    @Operation(summary = "删除标签及其全部关系")
     public void deleteTag(@PathVariable("tagId") long tagId) {
         try {
             store.deleteTag(tagId);
@@ -231,6 +368,7 @@ public class SmartTagController implements DisposableBean {
 
     /** 清掉一件作品上的全部 AI / 人工标签关系（词表保留）。 */
     @DeleteMapping("/artworks/{artworkId}/tags")
+    @Operation(summary = "清掉一件作品上的全部智能标签关系")
     public void deleteArtworkTags(@PathVariable("artworkId") long artworkId) {
         try {
             store.deleteArtworkTags(artworkId);
@@ -246,6 +384,15 @@ public class SmartTagController implements DisposableBean {
      * failed，不静默跳过。
      */
     @PostMapping("/jobs")
+    @Operation(summary = "启动批量打标签任务（受理时固定 AI 配置指纹）")
+    @ApiResponses({
+            @ApiResponse(responseCode = "200",
+                    description = "已受理；status 为 running，或 paused（配置不可验证 / 队列已满，"
+                            + "可用 resume 在明确确认后继续）"),
+            @ApiResponse(responseCode = "400",
+                    description = "作品 id 为空、非整数、非正或超过批量大小"),
+            @ApiResponse(responseCode = "503",
+                    description = "插件已禁用、正在停止或私有库不可用")})
     public JobAccepted startJob(@RequestBody StartJobRequest request) {
         requireEnabled();
         requireNotStopping();
@@ -254,6 +401,7 @@ public class SmartTagController implements DisposableBean {
         }
         // 受理时校验 id：null 会让 List.copyOf 抛 NPE 裸奔 500，非正 id
         // 会被受理后跑到该件才失败、整批停在中间；都在这里 400 拒绝。
+        // 小数 id 已在反序列化边界被 ExactInteger 整批拒绝。
         if (request.artworkIds().stream().anyMatch(id -> id == null || id <= 0)) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST,
                     "smart-tag.invalid-artwork-id");
@@ -263,24 +411,60 @@ public class SmartTagController implements DisposableBean {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST,
                     "smart-tag.batch-too-large");
         }
+        // 受理阶段就固定配置身份并持久化：排队期间改了 AI 接口 / 模型，
+        // 任务开始时按指纹不一致暂停，不静默向新配置发送作品图片。
+        String fingerprint;
+        try {
+            fingerprint = service.currentFingerprint();
+        } catch (ServiceAccessException e) {
+            throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE,
+                    "smart-tag.provider-unavailable", e);
+        }
         String jobId = UUID.randomUUID().toString();
-        var job = new SmartTagStore.SmartTagJob(jobId, 0L, null, "running", null,
-                System.currentTimeMillis(), ids, effectiveOverwrite(request.overwrite()), 0);
+        boolean overwrite = effectiveOverwrite(request.overwrite());
+        if (fingerprint == null) {
+            // 没有可验证指纹（AI 未配置 / 提供者不给指纹）：先落 paused
+            // 等明确处理，不受理成 running 后在后台自行决定用哪套配置。
+            var paused = new SmartTagStore.SmartTagJob(jobId, 0L, null, "paused",
+                    "smart-tag.config-unverifiable", System.currentTimeMillis(),
+                    ids, overwrite, 0);
+            try {
+                store.saveJobCheckpoint(paused);
+            } catch (SQLException e) {
+                throw unavailable(e);
+            }
+            log.info("smart-tag job {} accepted paused config-unverifiable artworks={}",
+                    jobId, ids.size());
+            return new JobAccepted(jobId, "paused");
+        }
+        var job = new SmartTagStore.SmartTagJob(jobId, 0L, fingerprint, "running", null,
+                System.currentTimeMillis(), ids, overwrite, 0);
         try {
             store.saveJobCheckpoint(job);
         } catch (SQLException e) {
             throw unavailable(e);
         }
-        submit(job, null);
-        return new JobAccepted(jobId, "running");
+        String status = submit(job, fingerprint);
+        log.info("smart-tag job {} accepted status={} artworks={} overwrite={}",
+                jobId, status, ids.size(), overwrite);
+        return new JobAccepted(jobId, status);
     }
 
     /**
      * 恢复一个未完成的批量任务（paused / failed / 重启后遗留的 running）：
      * 按检查点保存的原始列表、覆盖选项与下一件下标继续，配置指纹必须与检查点
      * 记录一致，否则暂停并保留检查点，不静默用新配置重跑。已完成的任务返回 409。
+     * 检查点没有指纹（受理时配置不可验证）时，恢复是用户的明确确认：
+     * 在恢复受理时固定当前配置指纹并持久化，之后仍按该指纹校验。
      */
     @PostMapping("/jobs/{jobId}/resume")
+    @Operation(summary = "恢复未完成的批量任务")
+    @ApiResponses({
+            @ApiResponse(responseCode = "200", description = "已恢复执行（或已在执行）"),
+            @ApiResponse(responseCode = "404", description = "任务不存在"),
+            @ApiResponse(responseCode = "409", description = "任务已完成或不可恢复"),
+            @ApiResponse(responseCode = "503",
+                    description = "插件已禁用、正在停止、配置仍不可验证或私有库不可用")})
     public JobAccepted resumeJob(@PathVariable("jobId") String jobId) {
         requireEnabled();
         requireNotStopping();
@@ -296,22 +480,75 @@ public class SmartTagController implements DisposableBean {
             var job = loadJobOr404(jobId);
             requireResumable(job);
             checkpointErrors.remove(jobId);
-            // 先把 running 落库再入队：恢复返回后立刻查询（哪怕首件推理
-            // 还没完成）也应看到正在执行，而不是旧的 paused 让页面停轮询。
+            cancelledJobs.remove(jobId);
+            String fingerprint = job.fingerprint();
+            if (fingerprint == null || fingerprint.isBlank()) {
+                try {
+                    fingerprint = service.currentFingerprint();
+                } catch (ServiceAccessException e) {
+                    throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE,
+                            "smart-tag.provider-unavailable", e);
+                }
+                if (fingerprint == null) {
+                    throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE,
+                            "smart-tag.config-unverifiable");
+                }
+            }
+            // 先把 running 与固定指纹落库再入队：恢复返回后立刻查询
+            // （哪怕首件推理还没完成）也应看到正在执行，而不是旧的
+            // paused 让页面停轮询；重启后指纹也不会丢。
             var running = new SmartTagStore.SmartTagJob(job.jobId(), job.cursorArtworkId(),
-                    job.fingerprint(), "running", null, System.currentTimeMillis(),
+                    fingerprint, "running", null, System.currentTimeMillis(),
                     job.artworkIds(), job.overwrite(), job.nextIndex());
             try {
                 store.saveJobCheckpoint(running);
             } catch (SQLException e) {
                 throw unavailable(e);
             }
-            enqueue(running, running.fingerprint());
+            String status = enqueue(running, fingerprint);
+            log.info("smart-tag job {} resume status={} nextIndex={}",
+                    jobId, status, running.nextIndex());
+            return new JobAccepted(jobId, status);
         } catch (RuntimeException e) {
             runningJobs.remove(jobId);
             throw e;
         }
-        return new JobAccepted(jobId, "running");
+    }
+
+    /**
+     * 取消一个批量任务：排队中的直接落 paused（smart-tag.cancelled），
+     * 执行中的在当前件提交前 / 下一件开始前停下并保留检查点，可再恢复。
+     * 不在本进程执行（已终态或重启遗留）的任务直接落 paused。
+     */
+    @PostMapping("/jobs/{jobId}/cancel")
+    @Operation(summary = "取消批量任务（保留检查点，可恢复）")
+    @ApiResponses({
+            @ApiResponse(responseCode = "200", description = "取消已受理"),
+            @ApiResponse(responseCode = "404", description = "任务不存在"),
+            @ApiResponse(responseCode = "409", description = "任务已完成")})
+    public JobAccepted cancelJob(@PathVariable("jobId") String jobId) {
+        var job = loadJobOr404(jobId);
+        if ("done".equals(job.status())) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "smart-tag.job-done");
+        }
+        cancelledJobs.add(jobId);
+        var future = jobFutures.get(jobId);
+        if (future != null) {
+            // 排队未开始时 FutureTask.cancel 会走 JobTask 的取消落盘；
+            // 执行中不中断推理线程，由任务在提交前检查取消标记。
+            future.cancel(false);
+        }
+        var registered = registeredTasks.get(jobId);
+        if (registered != null) {
+            registered.cancel();
+        }
+        if (!runningJobs.contains(jobId)) {
+            checkpoint(job, job.nextIndex(), job.fingerprint(), "paused",
+                    "smart-tag.cancelled", job.cursorArtworkId());
+            cancelledJobs.remove(jobId);
+        }
+        log.info("smart-tag job {} cancel requested", jobId);
+        return new JobAccepted(jobId, "paused");
     }
 
     private SmartTagStore.SmartTagJob loadJobOr404(String jobId) {
@@ -337,6 +574,10 @@ public class SmartTagController implements DisposableBean {
 
     /** 查批量任务进度 / 检查点：没有该任务返回 404。 */
     @GetMapping("/jobs/{jobId}")
+    @Operation(summary = "查批量任务进度 / 检查点")
+    @ApiResponses({
+            @ApiResponse(responseCode = "200", description = "任务状态与检查点"),
+            @ApiResponse(responseCode = "404", description = "任务不存在")})
     public SmartTagStore.SmartTagJob jobStatus(@PathVariable("jobId") String jobId) {
         try {
             var job = store.loadJob(jobId);
@@ -365,30 +606,79 @@ public class SmartTagController implements DisposableBean {
         }
     }
 
-    private void submit(SmartTagStore.SmartTagJob job, String expectedFingerprint) {
+    private String submit(SmartTagStore.SmartTagJob job, String expectedFingerprint) {
         if (runningJobs.add(job.jobId())) {
-            enqueue(job, expectedFingerprint);
+            return enqueue(job, expectedFingerprint);
         }
+        return "running";
     }
 
-    /** 入队执行（调用方须已取得该 job 的执行权）。 */
-    private void enqueue(SmartTagStore.SmartTagJob job, String expectedFingerprint) {
-        try {
-            jobs.execute(new JobTask(job, expectedFingerprint));
-        } catch (RejectedExecutionException e) {
-            runningJobs.remove(job.jobId());
-            checkpoint(job, job.nextIndex(), job.fingerprint(), "paused",
-                    "smart-tag.plugin-stopping", job.cursorArtworkId());
+    /**
+     * 入队执行（调用方须已取得该 job 的执行权）。任务先登记到宿主
+     * {@link PluginRuntimeTaskRegistrar}，包装器提交给本插件有界执行器，
+     * 执行器返回的 Future 立即 bindCancellation——宿主热重载 quiesce
+     * 时能看到真实活动任务、取消排队任务并等待执行中的任务排空，
+     * 不会误判已排空后让新实例重复恢复同一任务。登记被拒（owner 已
+     * 停止接收）或队列已满时任务落 paused，可恢复，不假装 running。
+     */
+    private String enqueue(SmartTagStore.SmartTagJob job, String expectedFingerprint) {
+        var jobTask = new JobTask(job, expectedFingerprint);
+        PluginRuntimeTask registered = null;
+        if (tasks != null) {
+            try {
+                registered = tasks.registerOneShot(jobTask);
+            } catch (RejectedExecutionException e) {
+                runningJobs.remove(job.jobId());
+                checkpoint(job, job.nextIndex(), expectedFingerprint, "paused",
+                        "smart-tag.plugin-stopping", job.cursorArtworkId());
+                log.info("smart-tag job {} paused plugin-stopping at enqueue", job.jobId());
+                return "paused";
+            }
+            registeredTasks.put(job.jobId(), registered);
         }
+        Runnable delegate = registered != null ? registered : jobTask;
+        var future = new FutureTask<Void>(delegate, null) {
+            @Override
+            public boolean cancel(boolean mayInterruptIfRunning) {
+                // 排队中被取消：业务任务不会再运行，在这里把检查点落为
+                // 可恢复状态；执行中则只置中断，任务自行在提交前停下。
+                if (jobTask.claimed.compareAndSet(false, true)) {
+                    jobTask.onCancelledBeforeStart();
+                }
+                return super.cancel(mayInterruptIfRunning);
+            }
+        };
+        jobFutures.put(job.jobId(), future);
+        try {
+            jobs.execute(future);
+        } catch (RejectedExecutionException e) {
+            jobFutures.remove(job.jobId(), future);
+            if (registered != null) {
+                registeredTasks.remove(job.jobId(), registered);
+                registered.discardUnsubmitted();
+            }
+            runningJobs.remove(job.jobId());
+            String reason = stopping ? "smart-tag.plugin-stopping" : "smart-tag.queue-full";
+            checkpoint(job, job.nextIndex(), expectedFingerprint, "paused",
+                    reason, job.cursorArtworkId());
+            log.info("smart-tag job {} paused {} at enqueue", job.jobId(), reason);
+            return "paused";
+        }
+        if (registered != null) {
+            registered.bindCancellation(future);
+        }
+        return "running";
     }
 
     /**
      * 排队中的批量任务。停止时 {@code shutdownNow()} 返回从未开始的任务，
      * 凭它把已受理未执行的任务落为可恢复状态，而不是丢弃后仍显示 running。
+     * {@code claimed} 保证业务任务与取消落盘只发生一次。
      */
     private final class JobTask implements Runnable {
         private final SmartTagStore.SmartTagJob job;
         private final String expectedFingerprint;
+        private final AtomicBoolean claimed = new AtomicBoolean();
 
         private JobTask(SmartTagStore.SmartTagJob job, String expectedFingerprint) {
             this.job = job;
@@ -397,94 +687,234 @@ public class SmartTagController implements DisposableBean {
 
         @Override
         public void run() {
-            runJob(job, expectedFingerprint);
+            if (claimed.compareAndSet(false, true)) {
+                runJob(job, expectedFingerprint);
+            }
+        }
+
+        /** 排队阶段被取消（用户取消或宿主 quiesce）：落可恢复状态。 */
+        void onCancelledBeforeStart() {
+            String reason = cancelledJobs.remove(job.jobId())
+                    ? "smart-tag.cancelled" : "smart-tag.plugin-stopping";
+            checkpoint(job, job.nextIndex(),
+                    expectedFingerprint != null ? expectedFingerprint : job.fingerprint(),
+                    "paused", reason, job.cursorArtworkId());
+            runningJobs.remove(job.jobId());
+            jobFutures.remove(job.jobId());
+            registeredTasks.remove(job.jobId());
+            log.info("smart-tag job {} paused {} before start", job.jobId(), reason);
         }
     }
 
+    /**
+     * 执行一个批量任务。整个执行都在异常边界内：配置检查、推理、提交
+     * 任一步抛错都落成可查询的 paused / failed，不留永久 running。
+     * 外部推理已完成但本地提交失败时标 {@code smart-tag.result-uncertain}：
+     * 结果未落库，恢复重试可能再次调用模型并产生费用，明确告知用户，
+     * 不承诺不重复计费。
+     */
     private void runJob(SmartTagStore.SmartTagJob job, String expectedFingerprint) {
         String jobId = job.jobId();
         var artworkIds = job.artworkIds();
         boolean overwrite = job.overwrite();
         int index = Math.min(Math.max(job.nextIndex(), 0), artworkIds.size());
         long cursor = job.cursorArtworkId();
+        String fingerprint = expectedFingerprint;
+        boolean inferenceDoneUncommitted = false;
+        log.info("smart-tag job {} started nextIndex={} total={}",
+                jobId, index, artworkIds.size());
         try {
             SmartTagBatchSession session;
             try {
                 session = service.beginBatch(expectedFingerprint);
             } catch (IllegalStateException | ServiceAccessException e) {
-                boolean configChanged = e instanceof ServiceAccessException
-                        || "smart-tag.config-changed".equals(e.getMessage());
+                boolean configIssue = e instanceof ServiceAccessException
+                        || isConfigKey(e.getMessage());
+                String reason = e instanceof ServiceAccessException
+                        ? "smart-tag.config-changed"
+                        : errorKeyOf(e, "smart-tag.ai-unavailable");
                 checkpoint(job, index, expectedFingerprint,
-                        configChanged ? "paused" : "failed",
-                        configChanged ? "smart-tag.config-changed" : e.getMessage(), cursor);
+                        configIssue ? "paused" : "failed", reason, cursor);
+                log.info("smart-tag job {} {} {}", jobId,
+                        configIssue ? "paused" : "failed", reason);
                 return;
             }
-            String fingerprint = session.fingerprint();
+            fingerprint = session.fingerprint();
             for (; index < artworkIds.size(); index++) {
                 long artworkId = artworkIds.get(index);
-                if (stopping || Thread.currentThread().isInterrupted()) {
-                    checkpoint(job, index, fingerprint, "paused",
-                            "smart-tag.plugin-stopping", cursor);
+                String stopReason = stopReason(jobId);
+                if (stopReason != null) {
+                    checkpoint(job, index, fingerprint, "paused", stopReason, cursor);
+                    log.info("smart-tag job {} paused {} nextIndex={}",
+                            jobId, stopReason, index);
                     return;
                 }
-                if (session.isStale()) {
+                if (!properties.snapshot().enabled()) {
+                    // 排队期间关掉智能标签开关：已受理任务也不再推理。
                     checkpoint(job, index, fingerprint, "paused",
-                            "smart-tag.config-changed", cursor);
+                            "smart-tag.disabled", cursor);
+                    log.info("smart-tag job {} paused smart-tag.disabled", jobId);
                     return;
                 }
                 try {
-                    if (!overwrite && !store.tagsForArtwork(artworkId).isEmpty()) {
-                        cursor = artworkId;
-                        if (!checkpoint(job, index + 1, fingerprint, "running", null, cursor)) {
-                            return;
-                        }
-                        continue;
-                    }
-                    var input = toInput(artworkId);
-                    var result = session.tagOne(input);
-                    cursor = artworkId;
-                    // 结果与推进后的进度同事务提交：进度写失败时结果一并
-                    // 回滚，不会出现新标签已提交、检查点还停在这一件，
-                    // 恢复后重复调用模型（覆盖模式下尤其如此）。
-                    var progress = new SmartTagStore.SmartTagJob(jobId, cursor,
-                            fingerprint, "running", null, System.currentTimeMillis(),
-                            artworkIds, overwrite, index + 1);
-                    try {
-                        store.commitBatchResult(artworkId, result, overwrite,
-                                fingerprint, progress);
-                        checkpointErrors.remove(jobId);
-                    } catch (SQLException e) {
-                        checkpointErrors.put(jobId, "smart-tag.checkpoint-failed");
+                    // 配置检查也在单件异常边界内：提供者在检查期间撤回
+                    // 同样落 paused，不让线程退出后仍显示 running。
+                    if (session.isStale()) {
+                        checkpoint(job, index, fingerprint, "paused",
+                                "smart-tag.config-changed", cursor);
+                        log.info("smart-tag job {} paused smart-tag.config-changed",
+                                jobId);
                         return;
                     }
+                    synchronized (artworkLock(artworkId)) {
+                        if (!overwrite && !store.tagsForArtwork(artworkId).isEmpty()) {
+                            cursor = artworkId;
+                            if (!checkpoint(job, index + 1, fingerprint, "running",
+                                    null, cursor)) {
+                                return;
+                            }
+                            continue;
+                        }
+                        var input = toInput(artworkId);
+                        var result = session.tagOne(input);
+                        inferenceDoneUncommitted = true;
+                        // 推理期间被取消 / 插件停止：不提交结果，保留检查点。
+                        String lateStop = stopReason(jobId);
+                        if (lateStop != null) {
+                            checkpoint(job, index, fingerprint, "paused",
+                                    lateStop, cursor);
+                            log.info("smart-tag job {} paused {} after inference",
+                                    jobId, lateStop);
+                            return;
+                        }
+                        cursor = artworkId;
+                        // 结果与推进后的进度同事务提交：进度写失败时结果一并
+                        // 回滚，不会出现新标签已提交、检查点还停在这一件。
+                        var progress = new SmartTagStore.SmartTagJob(jobId, cursor,
+                                fingerprint, "running", null,
+                                System.currentTimeMillis(), artworkIds, overwrite,
+                                index + 1);
+                        try {
+                            store.commitBatchResult(artworkId, result, overwrite,
+                                    fingerprint, progress);
+                            checkpointErrors.remove(jobId);
+                            inferenceDoneUncommitted = false;
+                        } catch (SQLException e) {
+                            // 推理已执行、本地未提交：独立再试一次把不确定
+                            // 状态持久化（指纹已在受理时落库，重启后仍可查）；
+                            // 写不进去时内存记录兜底供本进程查询。
+                            log.warn("smart-tag job {} result commit failed artwork={}",
+                                    jobId, artworkId, e);
+                            if (!checkpoint(job, index, fingerprint, "failed",
+                                    "smart-tag.result-uncertain", cursor)) {
+                                checkpointErrors.put(jobId,
+                                        "smart-tag.result-uncertain");
+                            }
+                            return;
+                        }
+                    }
                 } catch (ResponseStatusException e) {
-                    // 作品已删除 / 画廊不可用等单件失败：记录并停在当前件，
-                    // 状态落 failed，不留在 running；恢复时从这件重试。
-                    checkpoint(job, index, fingerprint, "failed", e.getReason(), cursor);
+                    checkpoint(job, index, fingerprint, "failed",
+                            errorKeyOf(e.getReason(), "smart-tag.artwork-unavailable"),
+                            cursor);
+                    log.info("smart-tag job {} failed {} artwork={}",
+                            jobId, e.getReason(), artworkId);
                     return;
                 } catch (IllegalStateException | ServiceAccessException e) {
-                    // AI 提供者在上传 / 推理期间撤回（ServiceAccessException）
-                    // 与配置变化同等处理：暂停并保留检查点，不卡 running。
-                    checkpoint(job, index, fingerprint, "paused",
-                            e instanceof IllegalStateException ? e.getMessage()
-                                    : "smart-tag.config-changed", cursor);
+                    String reason = e instanceof IllegalStateException
+                            ? errorKeyOf(e, "smart-tag.config-changed")
+                            : "smart-tag.config-changed";
+                    checkpoint(job, index, fingerprint, "paused", reason, cursor);
+                    log.info("smart-tag job {} paused {}", jobId, reason);
                     return;
                 } catch (AiClientException e) {
+                    String stop = stopReason(jobId);
+                    if (stop != null) {
+                        // 取消 / 停机中断了推理：按暂停落盘，不报 AI 失败。
+                        checkpoint(job, index, fingerprint, "paused", stop, cursor);
+                        log.info("smart-tag job {} paused {} during inference",
+                                jobId, stop);
+                        return;
+                    }
                     boolean configChanged = e.getMessage() != null
                             && e.getMessage().contains("CONFIG_CHANGED");
+                    String reason = configChanged
+                            ? "smart-tag.config-changed" : "smart-tag.ai-failed";
+                    // 提供者异常原文只进日志，持久化与查询只给固定原因键。
+                    log.warn("smart-tag job {} ai failed artwork={}", jobId, artworkId, e);
                     checkpoint(job, index, fingerprint,
-                            configChanged ? "paused" : "failed", e.getMessage(), cursor);
+                            configChanged ? "paused" : "failed", reason, cursor);
                     return;
-                } catch (IllegalArgumentException | SmartTagAiException | SQLException e) {
-                    // 模型返回无效 JSON、明确失败状态、存储失败：同样落 failed。
-                    checkpoint(job, index, fingerprint, "failed", e.getMessage(), cursor);
+                } catch (SmartTagAiException e) {
+                    checkpoint(job, index, fingerprint, "failed", e.errorKey(), cursor);
+                    return;
+                } catch (IllegalArgumentException e) {
+                    log.warn("smart-tag job {} bad ai result artwork={}",
+                            jobId, artworkId, e);
+                    checkpoint(job, index, fingerprint, "failed",
+                            "smart-tag.bad-ai-result", cursor);
+                    return;
+                } catch (SQLException e) {
+                    log.warn("smart-tag job {} storage failed artwork={}",
+                            jobId, artworkId, e);
+                    String reason = inferenceDoneUncommitted
+                            ? "smart-tag.result-uncertain"
+                            : "smart-tag.storage-unavailable";
+                    if (!checkpoint(job, index, fingerprint, "failed", reason, cursor)) {
+                        checkpointErrors.put(jobId, reason);
+                    }
                     return;
                 }
             }
             checkpoint(job, index, fingerprint, "done", null, cursor);
+            log.info("smart-tag job {} done total={}", jobId, artworkIds.size());
+        } catch (Throwable unexpected) {
+            if (unexpected instanceof VirtualMachineError
+                    || unexpected instanceof ThreadDeath) {
+                throw (Error) unexpected;
+            }
+            // 兜底异常边界：任何未预期错误都落终态，不留永久 running。
+            log.error("smart-tag job {} unexpected failure", jobId, unexpected);
+            String reason = inferenceDoneUncommitted
+                    ? "smart-tag.result-uncertain" : "smart-tag.internal-error";
+            if (!checkpoint(job, index, fingerprint, "failed", reason, cursor)) {
+                checkpointErrors.put(jobId, reason);
+            }
         } finally {
             runningJobs.remove(jobId);
+            jobFutures.remove(jobId);
+            registeredTasks.remove(jobId);
+            cancelledJobs.remove(jobId);
         }
+    }
+
+    /** 任务应停下的原因（用户取消 / 插件停止 / 线程中断），不停返回 null。 */
+    private String stopReason(String jobId) {
+        if (cancelledJobs.contains(jobId)) {
+            return "smart-tag.cancelled";
+        }
+        if (stopping || Thread.currentThread().isInterrupted()) {
+            return "smart-tag.plugin-stopping";
+        }
+        return null;
+    }
+
+    private static boolean isConfigKey(String message) {
+        return "smart-tag.config-changed".equals(message)
+                || "smart-tag.config-unverifiable".equals(message);
+    }
+
+    /**
+     * 诊断信息脱敏：只放行本插件的固定原因键（smart-tag.*），提供者 /
+     * 存储等外部异常原文不持久化、不经查询接口返回，只进服务端日志。
+     */
+    static String errorKeyOf(Throwable e, String fallback) {
+        return errorKeyOf(e == null ? null : e.getMessage(), fallback);
+    }
+
+    static String errorKeyOf(String message, String fallback) {
+        return message != null && message.startsWith("smart-tag.")
+                && message.matches("[a-z0-9.\\-]+") ? message : fallback;
     }
 
     /**
@@ -517,25 +947,39 @@ public class SmartTagController implements DisposableBean {
     }
 
     public void shutdown() {
+        // DisposableBean.destroy 与 @Bean(destroyMethod) 可能各调一次：
+        // 只执行一次，避免重复等待把关闭拖成两倍时长。
+        if (!shutdownOnce.compareAndSet(false, true)) {
+            return;
+        }
         stopping = true;
-        // shutdownNow 返回已受理但从未开始的排队任务：逐个落为 paused
-        // 并保留原进度，重载后可查到正确状态并凭 resume 继续；正在执行
-        // 的任务在下一件开始前自行落 paused。
+        // 先撤销宿主登记的任务：排队中的包装器被宿主清除 delegate，
+        // Future 取消走 onCancelledBeforeStart 落 paused；执行中的
+        // 任务在提交前 / 下一件开始前检查 stopping 自行落 paused，
+        // 不把结果提交到已关闭的私库、也不与新实例重复推理。
+        for (var future : jobFutures.values()) {
+            future.cancel(false);
+        }
+        for (var registered : registeredTasks.values()) {
+            registered.cancel();
+        }
+        // shutdownNow 返回已受理但从未开始的排队 Future：逐个取消，
+        // 落盘逻辑与上面同一条路径（claimed 保证只落一次）。
         for (var pending : jobs.shutdownNow()) {
-            if (pending instanceof JobTask task) {
-                checkpoint(task.job, task.job.nextIndex(),
-                        task.expectedFingerprint != null
-                                ? task.expectedFingerprint : task.job.fingerprint(),
-                        "paused", "smart-tag.plugin-stopping",
-                        task.job.cursorArtworkId());
-                runningJobs.remove(task.job.jobId());
+            if (pending instanceof FutureTask<?> future) {
+                future.cancel(false);
             }
         }
         try {
-            jobs.awaitTermination(5, TimeUnit.SECONDS);
+            if (!jobs.awaitTermination(5, TimeUnit.SECONDS)) {
+                // 提供者忽略中断时旧线程可能仍存活：明确记录，任务检查点
+                // 保持可恢复状态；宿主侧以登记任务的 drain 为准。
+                log.warn("smart-tag batch executor did not terminate within 5s");
+            }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         }
+        log.info("smart-tag controller shutdown complete");
     }
 
     /** 执行器是否已停止（生命周期测试与诊断用）。 */

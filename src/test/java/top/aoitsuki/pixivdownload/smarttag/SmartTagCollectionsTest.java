@@ -75,8 +75,8 @@ class SmartTagCollectionsTest {
         var page = collections(db, works).search(filter(List.of("月夜", "猫"), List.of(), List.of()));
         assertEquals(List.of(2L, 3L), workIds(page));
         assertEquals(2, page.totalElements());
-        assertEquals(1, works.searchAllCalls);
-        assertEquals(0, works.searchCalls);
+        assertEquals(0, works.searchAllCalls);
+        assertEquals(1, works.searchCalls);
     }
 
     @Test
@@ -140,6 +140,7 @@ class SmartTagCollectionsTest {
         works.allWorks = works(1, 2, 3);
         db.session.queryResults.add(vocab(tagRow(10, "A")));
         db.session.queryResults.add(artworkRows(1, 2));
+        db.session.queryResults.add(List.of());
         db.session.queryResults.add(List.of());
         db.session.queryResults.add(vocab(tagRow(11, "B")));
         db.session.queryResults.add(artworkRows(2, 3));

@@ -132,7 +132,7 @@ public final class SmartTagStore {
                             "normalized_name", col("normalized_name", TAGS_TABLE),
                             "display_name", col("display_name", TAGS_TABLE),
                             "created_at", col("created_at", TAGS_TABLE)),
-                    null, List.of(), List.of(orderBy("normalized_name", TAGS_TABLE)),
+                    null, List.of(), List.of(orderBy("normalized_name", TAGS_TABLE), orderBy("id", TAGS_TABLE)),
                     PAGE_SIZE, pageOffset)));
             for (var row : rows) {
                 out.add(new SmartTag(longValue(row, "id"), stringValue(row, "normalized_name"),
@@ -161,6 +161,33 @@ public final class SmartTagStore {
                 stringValue(row, "display_name"), longValue(row, "created_at"));
     }
 
+    /**
+     * 按显示名精确取词条（归一化后比较）：标签改名后收藏夹按新显示名也能查到，
+     * 不必知道原始归一化名称。多个词条同显示名时取 id 最小的一个。
+     */
+    public SmartTag findTagByDisplayName(String displayName) throws SQLException {
+        String wanted = normalize(displayName);
+        if (wanted.isEmpty()) {
+            return null;
+        }
+        var rows = read(session -> session.query(new Query(TAGS_TABLE,
+                Map.of("id", col("id", TAGS_TABLE),
+                        "normalized_name", col("normalized_name", TAGS_TABLE),
+                        "display_name", col("display_name", TAGS_TABLE),
+                        "created_at", col("created_at", TAGS_TABLE)),
+                Expression.call(Expression.Operator.EQUAL,
+                        Expression.call(Expression.Operator.LOWER_ASCII,
+                                col("display_name", TAGS_TABLE)),
+                        Expression.value(wanted)),
+                List.of(), List.of(orderBy("id", TAGS_TABLE)), 1, 0)));
+        if (rows.isEmpty()) {
+            return null;
+        }
+        var row = rows.get(0);
+        return new SmartTag(longValue(row, "id"), stringValue(row, "normalized_name"),
+                stringValue(row, "display_name"), longValue(row, "created_at"));
+    }
+
     /** 一件作品上的全部标签（先查关系行，再逐个取显示名；v1 接受 N+1，量小）。 */
     public List<ArtworkTag> tagsForArtwork(long artworkId) throws SQLException {
         var out = new ArrayList<ArtworkTag>();
@@ -172,7 +199,8 @@ public final class SmartTagStore {
                             "confidence", col("confidence", ARTWORK_TAGS_TABLE),
                             "fingerprint", col("fingerprint", ARTWORK_TAGS_TABLE)),
                     eq("artwork_id", ARTWORK_TAGS_TABLE, artworkId),
-                    List.of(), List.of(orderBy("created_at", ARTWORK_TAGS_TABLE)),
+                    List.of(), List.of(orderBy("created_at", ARTWORK_TAGS_TABLE),
+                            orderBy("tag_id", ARTWORK_TAGS_TABLE)),
                     PAGE_SIZE, pageOffset)));
             for (var row : rows) {
                 long tagId = longValue(row, "tag_id");
@@ -199,7 +227,8 @@ public final class SmartTagStore {
             var rows = read(session -> session.query(new Query(ARTWORK_TAGS_TABLE,
                     Map.of("artwork_id", col("artwork_id", ARTWORK_TAGS_TABLE)),
                     eq("tag_id", ARTWORK_TAGS_TABLE, tagId),
-                    List.of(), List.of(orderBy("created_at", ARTWORK_TAGS_TABLE)),
+                    List.of(), List.of(orderBy("created_at", ARTWORK_TAGS_TABLE),
+                            orderBy("artwork_id", ARTWORK_TAGS_TABLE)),
                     PAGE_SIZE, pageOffset)));
             for (var row : rows) {
                 seen.add(longValue(row, "artwork_id"));
@@ -228,6 +257,32 @@ public final class SmartTagStore {
      * 人工标签（{@link #SOURCE_MANUAL}）不在覆盖范围内，完整保留；
      * 写入中途失败时整笔事务回滚，旧 AI 标签也不会丢。
      */
+    /**
+     * 不覆盖保存：同一事务里先确认作品上还没有任何标签关系，有则不写入
+     * 并返回 false。单件与批量并发时，推理前的检查都可能通过，最终以
+     * 提交时的复查为准，避免 overwrite=false 仍写出两份标签。
+     */
+    public boolean saveResultIfAbsent(long artworkId, SmartTagService.SmartTagResult result,
+                                      String source, String fingerprint) throws SQLException {
+        Objects.requireNonNull(result, "result");
+        return transaction(session -> {
+            if (hasRelations(session, artworkId)) {
+                return false;
+            }
+            insertResult(session, artworkId, result, source, fingerprint);
+            return true;
+        });
+    }
+
+    private boolean hasRelations(DatabaseSession session, long artworkId)
+            throws SQLException {
+        var rows = session.query(new Query(ARTWORK_TAGS_TABLE,
+                Map.of("tag_id", col("tag_id", ARTWORK_TAGS_TABLE)),
+                eq("artwork_id", ARTWORK_TAGS_TABLE, artworkId),
+                List.of(), List.of(), 1, 0));
+        return !rows.isEmpty();
+    }
+
     public void replaceAiResult(long artworkId, SmartTagService.SmartTagResult result,
                                 String fingerprint) throws SQLException {
         Objects.requireNonNull(result, "result");
@@ -251,18 +306,26 @@ public final class SmartTagStore {
      * 新标签已提交而检查点还停在这一件，恢复后会重复调用模型（计费模型
      * 可能重复收费）；同事务则不存在这种不一致状态。
      */
-    public void commitBatchResult(long artworkId, SmartTagService.SmartTagResult result,
-                                  boolean overwrite, String fingerprint,
-                                  SmartTagJob checkpoint) throws SQLException {
+    /**
+     * 返回是否写入了结果。不覆盖模式下提交时复查：作品在推理期间已被
+     * 其它路径打上标签时，只推进检查点、不再写入第二份结果。
+     */
+    public boolean commitBatchResult(long artworkId, SmartTagService.SmartTagResult result,
+                                     boolean overwrite, String fingerprint,
+                                     SmartTagJob checkpoint) throws SQLException {
         Objects.requireNonNull(result, "result");
         Objects.requireNonNull(checkpoint, "checkpoint");
-        transaction(session -> {
+        return transaction(session -> {
+            if (!overwrite && hasRelations(session, artworkId)) {
+                insertCheckpoint(session, checkpoint);
+                return false;
+            }
             if (overwrite) {
                 deleteAiRelations(session, artworkId);
             }
             insertResult(session, artworkId, result, SOURCE_AI, fingerprint);
             insertCheckpoint(session, checkpoint);
-            return null;
+            return true;
         });
     }
 
@@ -397,9 +460,23 @@ public final class SmartTagStore {
         if (!rows.isEmpty()) {
             return longValue(rows.get(0), "id");
         }
-        return session.insertGenerated(TAGS_TABLE,
-                Map.of("normalized_name", normalized, "display_name", display,
-                        "created_at", System.currentTimeMillis()), "id");
+        try {
+            return session.insertGenerated(TAGS_TABLE,
+                    Map.of("normalized_name", normalized, "display_name", display,
+                            "created_at", System.currentTimeMillis()), "id");
+        } catch (SQLException e) {
+            // 并发写入同一新标签：唯一约束让后到者失败，重查取先到者的 id
+            // 继续（SQLite 下语句级回滚后可重查；个别数据库整事务中止时
+            // 重查同样失败，异常上抛、任务可恢复重试，不产生重复词条）。
+            var retry = session.query(new Query(TAGS_TABLE,
+                    Map.of("id", col("id", TAGS_TABLE)),
+                    eq("normalized_name", TAGS_TABLE, normalized),
+                    List.of(), List.of(), 1, 0));
+            if (!retry.isEmpty()) {
+                return longValue(retry.get(0), "id");
+            }
+            throw e;
+        }
     }
 
     private String displayNameOf(long tagId) throws SQLException {

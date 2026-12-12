@@ -118,10 +118,34 @@ public class SmartTagService {
      * 调用方应暂停任务并保留检查点，等用户确认后再决定是否用新配置重跑，
      * 不得静默用新配置继续、把结果记在旧指纹名下。
      */
+    /**
+     * 当前配置身份（多模态优先，与 {@link #beginBatch(String)} 选路一致）：
+     * 批量任务受理时用它固定并持久化指纹，排队期间配置变了也不会被静默
+     * 换用。没有可用路径或提供者不给可验证指纹时返回 null，调用方应把
+     * 任务置为暂停等待明确处理，而不是先受理、执行时再决定用哪套配置。
+     */
+    public String currentFingerprint() {
+        var inference = multimodal();
+        if (inference != null) {
+            String fingerprint = inference.capabilities().fingerprint();
+            return fingerprint == null || fingerprint.isBlank() ? null : fingerprint;
+        }
+        if (!textAvailable()) {
+            return null;
+        }
+        return ai.configurationFingerprint()
+                .filter(f -> !f.isBlank()).orElse(null);
+    }
+
     public SmartTagBatchSession beginBatch(String expectedFingerprint) {
         var inference = multimodal();
         if (inference != null) {
             String fingerprint = inference.capabilities().fingerprint();
+            if (fingerprint == null || fingerprint.isBlank()) {
+                // 持久任务没有可验证的配置身份就不能发请求：暂停等明确处理，
+                // 不退回无绑定调用。
+                throw new IllegalStateException("smart-tag.config-unverifiable");
+            }
             if (expectedFingerprint != null && !expectedFingerprint.equals(fingerprint)) {
                 throw new IllegalStateException("smart-tag.config-changed");
             }
@@ -132,6 +156,9 @@ public class SmartTagService {
                     ? "smart-tag.config-changed" : "smart-tag.ai-unavailable");
         }
         String fingerprint = ai.configurationFingerprint().orElse(null);
+        if (fingerprint == null || fingerprint.isBlank()) {
+            throw new IllegalStateException("smart-tag.config-unverifiable");
+        }
         if (expectedFingerprint != null && !expectedFingerprint.equals(fingerprint)) {
             throw new IllegalStateException("smart-tag.config-changed");
         }
@@ -143,6 +170,9 @@ public class SmartTagService {
     /** 批量会话的指纹是否已失效（配置变了或提供者撤回 = 本次任务应暂停）。 */
     boolean isSessionStale(SmartTagBatchSession.Mode mode, String fingerprint,
                            AiChatClient textSource) {
+        if (fingerprint == null || fingerprint.isBlank()) {
+            return true;
+        }
         return switch (mode) {
             case MULTIMODAL -> {
                 var inference = multimodal();
@@ -295,6 +325,11 @@ public class SmartTagService {
             throw new IllegalStateException("smart-tag.ai-unavailable");
         }
         var messages = messagesFor(input);
+        if (bound != null && (fingerprint == null || fingerprint.isBlank())) {
+            // 批量会话的绑定客户端没有可验证指纹时不退回普通 chat()：
+            // 那会绕过配置身份校验、把结果记在未知配置名下。
+            throw new IllegalStateException("smart-tag.config-unverifiable");
+        }
         var result = fingerprint != null
                 ? client.chatBound(fingerprint, CALL_TYPE, messages, AiChatOptions.json())
                 : client.chat(CALL_TYPE, messages, AiChatOptions.json());

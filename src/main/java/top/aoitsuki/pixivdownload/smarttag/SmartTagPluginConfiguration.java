@@ -16,6 +16,7 @@ import top.sywyar.pixivdownload.core.work.service.WorkQueryService;
 import top.sywyar.pixivdownload.plugin.api.plugin.PluginManagedBean;
 import top.sywyar.pixivdownload.plugin.api.service.PluginServices;
 import top.sywyar.pixivdownload.plugin.api.storage.PluginDatabase;
+import top.sywyar.pixivdownload.plugin.api.task.PluginRuntimeTaskRegistrar;
 
 /**
  * 智能标签插件在宿主 Spring 子上下文里的装配（每插件一个的配置类）。
@@ -81,13 +82,16 @@ public class SmartTagPluginConfiguration {
     }
 
     // destroyMethod：插件卸载 / 热重载关闭子上下文时停掉批量执行器，不留旧线程。
+    // PluginRuntimeTaskRegistrar 由宿主按插件身份在子上下文提供：批量任务
+    // 登记到宿主生命周期，热重载 quiesce 能取消排队任务并等待排空。
     @Bean(destroyMethod = "shutdown")
     public SmartTagController smartTagController(SmartTagService service, SmartTagStore store,
                                                 ObjectProvider<WorkMetadataRepository> metadata,
                                                 ObjectProvider<WorkAssetService> assets,
-                                                SmartTagProperties properties) {
+                                                SmartTagProperties properties,
+                                                ObjectProvider<PluginRuntimeTaskRegistrar> tasks) {
         return new SmartTagController(service, store, metadata.getIfAvailable(),
-                assets.getIfAvailable(), properties);
+                assets.getIfAvailable(), properties, tasks.getIfAvailable());
     }
 
     @Bean

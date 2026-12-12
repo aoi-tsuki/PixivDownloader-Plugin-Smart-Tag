@@ -335,15 +335,16 @@ class SmartTagControllerTest {
         // 第一件提交失败后停止推进，第二件不再调用模型。
         Thread.sleep(2000);
         assertEquals(1, ai.chatBoundCalls);
-        // 结果与进度只用了一个事务（分开写会是两个）。
-        assertEquals(transactionsBeforeCommit + 1, db.transactions);
+        // 结果与进度同事务提交（失败回滚），随后独立再试一次持久化
+        // result-uncertain 状态；两次都写不进去时内存记录兜底查询。
+        assertEquals(transactionsBeforeCommit + 2, db.transactions);
         var runningRow = jobRow("job-ckpt", "42,43", 0L);
         runningRow.put("status", "running");
         runningRow.put("overwrite_existing", 1L);
         db.session.queryResults.add(List.of(runningRow));
         var status = c.jobStatus("job-ckpt");
         assertEquals("failed", status.status());
-        assertEquals("smart-tag.checkpoint-failed", status.error());
+        assertEquals("smart-tag.result-uncertain", status.error());
     }
 
     @Test

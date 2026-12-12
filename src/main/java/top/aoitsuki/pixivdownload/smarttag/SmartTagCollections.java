@@ -66,7 +66,10 @@ public final class SmartTagCollections {
         }
 
         private static <T> List<T> orEmpty(List<T> list) {
-            return list == null ? List.of() : List.copyOf(list);
+            // 含 null 元素的列表（如 authorIds=1,,2 的解析残留）不让
+            // List.copyOf 抛 NPE 裸奔 500，空位直接忽略。
+            return list == null ? List.of()
+                    : list.stream().filter(java.util.Objects::nonNull).toList();
         }
 
         /** 是否带了 AI 标签条件（任一标签列表非空）。 */
@@ -120,12 +123,27 @@ public final class SmartTagCollections {
         if (!filter.hasSmartTagFilter()) {
             return works.search(query);
         }
-        // 有 AI 标签条件：先拿画廊全部匹配，再按 include / exclude 求集、内存分页。
-        var all = works.searchAll(query);
-        var matched = all.stream()
-                .filter(w -> match.include() == null || match.include().contains(w.workId()))
-                .filter(w -> !match.exclude().contains(w.workId()))
-                .toList();
+        // 有 AI 标签条件：分页扫描画廊匹配（每页 100 件），边扫边按
+        // include / exclude 求集，只保留命中项，不一次性物化全部作品；
+        // 总数仍精确（扫完才知道），内存占用与命中数成正比。
+        var matched = new ArrayList<WorkSummary>();
+        for (int scanPage = 0; ; scanPage++) {
+            var scanQuery = new WorkQuery(WorkType.ARTWORK, scanPage, 100,
+                    filter.sort(), filter.order(), null, null, filter.r18(), filter.ai(),
+                    null, null, null, null, null,
+                    authorIds, null, null, null, null, null);
+            var chunk = works.search(scanQuery);
+            for (var work : chunk.content()) {
+                if ((match.include() == null || match.include().contains(work.workId()))
+                        && !match.exclude().contains(work.workId())) {
+                    matched.add(work);
+                }
+            }
+            if (chunk.content().size() < 100
+                    || (long) (scanPage + 1) * 100 >= chunk.totalElements()) {
+                break;
+            }
+        }
         int total = matched.size();
         int totalPages = total == 0 ? 0 : (total + filter.size() - 1) / filter.size();
         // page 只钳下限，page * size 用 long 算，避免大 page 时 int 溢出成负数。
@@ -180,9 +198,15 @@ public final class SmartTagCollections {
         return new SmartTagMatch(include, exclude);
     }
 
-    /** 按归一化名称精确取词条 id；词表里没有返回 null。 */
+    /**
+     * 按名称取词条 id：先按归一化名称精确查，查不到再按当前显示名查——
+     * 标签改名后按新显示名（页面上看到的名字）也能筛到，不必知道原始名称。
+     */
     private Long tagIdOf(String name) throws SQLException {
         var tag = store.findTagByNormalizedName(SmartTagStore.normalize(name));
+        if (tag == null) {
+            tag = store.findTagByDisplayName(name);
+        }
         return tag == null ? null : tag.id();
     }
 
@@ -196,15 +220,15 @@ public final class SmartTagCollections {
         if (names.isEmpty()) {
             return ids.isEmpty() ? null : List.copyOf(new LinkedHashSet<>(ids));
         }
+        // 同名作者可能有多位：按名字应返回全部同名作者的作品，不只第一位。
         var byName = works.authors(new AuthorQuery(WorkType.ARTWORK, null)).stream()
-                .collect(Collectors.toMap(a -> a.name().toLowerCase(Locale.ROOT),
-                        a -> a.authorId(), (a, b) -> a));
+                .collect(Collectors.groupingBy(
+                        a -> a.name().toLowerCase(Locale.ROOT),
+                        Collectors.mapping(a -> a.authorId(), Collectors.toList())));
         for (String name : names) {
-            Long id = byName.get(name.toLowerCase(Locale.ROOT));
-            if (id == null) {
-                return List.of();
-            }
-            ids.add(id);
+            // 不存在的作者名只是不贡献结果，不清空其它有效作者的命中；
+            // 全部名字都不存在且没有 authorIds 时 ids 为空，调用方返回空集。
+            ids.addAll(byName.getOrDefault(name.toLowerCase(Locale.ROOT), List.of()));
         }
         return List.copyOf(new LinkedHashSet<>(ids));
     }

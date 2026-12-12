@@ -91,6 +91,7 @@ final class SmartTagTestFakes {
             query.orderBy().forEach(order -> validateExpression(order.expression()));
         }
         final Deque<List<Map<String, Object>>> queryResults = new ArrayDeque<>();
+        final List<Query> queries = new ArrayList<>();
         final List<String> inserts = new ArrayList<>();
         final List<Map<String, Object>> insertedValues = new ArrayList<>();
         final List<String> deletes = new ArrayList<>();
@@ -102,6 +103,7 @@ final class SmartTagTestFakes {
         @Override
         public List<Map<String, Object>> query(Query query) {
             validateQuery(query);
+            queries.add(query);
             return queryResults.isEmpty() ? List.of() : queryResults.removeFirst();
         }
 
@@ -233,6 +235,8 @@ final class SmartTagTestFakes {
         /** 并发测试用：chatBound 进入时 countDown 并等 release 放行。 */
         java.util.concurrent.CountDownLatch entered;
         java.util.concurrent.CountDownLatch release;
+        /** 非空时 chatBound 抛带此原文的 AiClientException（诊断脱敏测试）。 */
+        String throwMessage;
 
         void gate() {
             if (entered != null) {
@@ -274,6 +278,9 @@ final class SmartTagTestFakes {
             lastChatBoundFingerprint = expectedFingerprint;
             chatBoundCalls++;
             gate();
+            if (throwMessage != null) {
+                throw new AiClientException(throwMessage);
+            }
             return new AiChatResult(json, "stop", null, null, null);
         }
 
@@ -298,6 +305,9 @@ final class SmartTagTestFakes {
                 lastChatBoundFingerprint = expectedFingerprint;
                 chatBoundCalls++;
                 gate();
+                if (throwMessage != null) {
+                    throw new AiClientException(throwMessage);
+                }
                 return new AiChatResult(json, "stop", null, null, null);
             }
 
@@ -443,6 +453,9 @@ final class SmartTagTestFakes {
         Status inferStatus = Status.OK;
         int mediaUnavailableTimes;
         boolean throwOnInfer;
+        /** capabilities() 调用超过此次数后抛 ServiceAccessException（撤回测试）。 */
+        int throwAfterCapabilities = Integer.MAX_VALUE;
+        int capabilitiesCalls;
         int openCalls;
         int appendCalls;
         int inferCalls;
@@ -452,6 +465,11 @@ final class SmartTagTestFakes {
 
         @Override
         public Capabilities capabilities() {
+            if (++capabilitiesCalls > throwAfterCapabilities) {
+                throw new top.sywyar.pixivdownload.plugin.api.service.ServiceAccessException(
+                        top.sywyar.pixivdownload.plugin.api.service.ServiceAccessException
+                                .Reason.UNAVAILABLE);
+            }
             return new Capabilities(configured, configured ? fingerprint : "",
                     mediaTypes, 20, 6 * 1024 * 1024, 12 * 1024 * 1024,
                     131072, 256, 2048, 262144);
