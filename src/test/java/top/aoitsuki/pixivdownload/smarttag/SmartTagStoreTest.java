@@ -33,11 +33,17 @@ class SmartTagStoreTest {
         final List<Map<String, Object>> insertedValues = new ArrayList<>();
         String failOnInsertTable;
         long nextId = 100L;
+        final Map<String, Map<String, Object>> insertedTags = new java.util.HashMap<>();
 
         @Override
         public List<Map<String, Object>> query(Query query) {
             // 与宿主一样校验列引用，参数写反会在这里直接失败。
             SmartTagTestFakes.FakeSession.validateQuery(query);
+            String normalized =
+                    SmartTagTestFakes.FakeSession.normalizedNameFilter(query);
+            if (normalized != null && insertedTags.containsKey(normalized)) {
+                return List.of(insertedTags.get(normalized));
+            }
             return queryResults.isEmpty() ? List.of() : queryResults.removeFirst();
         }
 
@@ -50,6 +56,15 @@ class SmartTagStoreTest {
             }
             inserts.add(table);
             insertedValues.add(values);
+            if ("smart_tags".equals(table)) {
+                String normalized = String.valueOf(values.get("normalized_name"));
+                if (insertedTags.containsKey(normalized)) {
+                    return 0;
+                }
+                var row = new java.util.HashMap<>(values);
+                row.put("id", ++nextId);
+                insertedTags.put(normalized, row);
+            }
             return 1;
         }
 

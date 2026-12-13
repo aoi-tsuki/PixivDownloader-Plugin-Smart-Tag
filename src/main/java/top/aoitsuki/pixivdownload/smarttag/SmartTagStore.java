@@ -454,23 +454,22 @@ public final class SmartTagStore {
         if (!rows.isEmpty()) {
             return longValue(rows.get(0), "id");
         }
-        try {
-            return session.insertGenerated(TAGS_TABLE,
-                    Map.of("normalized_name", normalized, "display_name", display,
-                            "created_at", System.currentTimeMillis()), "id");
-        } catch (SQLException e) {
-            // 并发写入同一新标签：唯一约束让后到者失败，重查取先到者的 id
-            // 继续（SQLite 下语句级回滚后可重查；个别数据库整事务中止时
-            // 重查同样失败，异常上抛、任务可恢复重试，不产生重复词条）。
-            var retry = session.query(new Query(TAGS_TABLE,
-                    Map.of("id", col("id", TAGS_TABLE)),
-                    eq("normalized_name", TAGS_TABLE, normalized),
-                    List.of(), List.of(), 1, 0));
-            if (!retry.isEmpty()) {
-                return longValue(retry.get(0), "id");
-            }
-            throw e;
+        // 并发写入同一新标签：用冲突忽略插入而不是先查后插撞唯一约束。
+        // PostgreSQL 下唯一约束冲突会中止整个事务，已推理结果与检查点
+        // 一并回滚、恢复可能重复计费；ON CONFLICT DO NOTHING 不中止
+        // 事务，插入后回查取先到者（或自己）的 id 继续。
+        session.insert(TAGS_TABLE,
+                Map.of("normalized_name", normalized, "display_name", display,
+                        "created_at", System.currentTimeMillis()),
+                DatabaseSession.Conflict.ignore("normalized_name"));
+        var inserted = session.query(new Query(TAGS_TABLE,
+                Map.of("id", col("id", TAGS_TABLE)),
+                eq("normalized_name", TAGS_TABLE, normalized),
+                List.of(), List.of(), 1, 0));
+        if (inserted.isEmpty()) {
+            throw new SQLException("smart-tag tag insert did not take effect");
         }
+        return longValue(inserted.get(0), "id");
     }
 
     private String displayNameOf(long tagId) throws SQLException {

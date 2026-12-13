@@ -97,6 +97,8 @@ final class SmartTagTestFakes {
         final List<String> deletes = new ArrayList<>();
         final List<Expression> deleteWheres = new ArrayList<>();
         String failOnInsertTable;
+        /** 已插入的词条（normalized_name -> 行）：模拟唯一约束与冲突忽略。 */
+        final Map<String, Map<String, Object>> insertedTags = new HashMap<>();
         int updateResult = 1;
         long nextId = 100L;
 
@@ -104,7 +106,25 @@ final class SmartTagTestFakes {
         public List<Map<String, Object>> query(Query query) {
             validateQuery(query);
             queries.add(query);
+            // ensureTag 插入后回查：命中已插入词条时直接返回，不消费预置队列。
+            String normalized = normalizedNameFilter(query);
+            if (normalized != null && insertedTags.containsKey(normalized)) {
+                return List.of(insertedTags.get(normalized));
+            }
             return queryResults.isEmpty() ? List.of() : queryResults.removeFirst();
+        }
+
+        static String normalizedNameFilter(Query query) {
+            if (!(query.where() instanceof Expression.Call call)
+                    || call.arguments().size() != 2
+                    || !(call.arguments().get(0) instanceof Expression.Column column)
+                    || !"smart_tags".equals(column.table())
+                    || !"normalized_name".equals(column.name())
+                    || !(call.arguments().get(1) instanceof Expression.Value value)
+                    || !(value.value() instanceof String text)) {
+                return null;
+            }
+            return text;
         }
 
         @Override
@@ -116,6 +136,15 @@ final class SmartTagTestFakes {
             }
             inserts.add(table);
             insertedValues.add(values);
+            if ("smart_tags".equals(table)) {
+                String normalized = String.valueOf(values.get("normalized_name"));
+                if (insertedTags.containsKey(normalized)) {
+                    return 0;
+                }
+                var row = new HashMap<>(values);
+                row.put("id", ++nextId);
+                insertedTags.put(normalized, row);
+            }
             return 1;
         }
 

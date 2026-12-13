@@ -301,6 +301,27 @@ class SmartTagAuditRound7Test {
         assertEquals(20, works.seenQueries.get(0).size(), "直接按请求页大小查画廊");
     }
 
+    // —— ensureTag 并发冲突：冲突忽略插入后回查先到者 id ——
+
+    @Test
+    void ensureTagConflictReusesWinnerId() throws Exception {
+        var db = new SmartTagTestFakes.FakeDatabase();
+        // 先到者已插入「月夜」词条 id=555；后到者首次查询时还看不到
+        // （预置空结果），插入冲突被忽略，回查命中先到者 id，不抛异常、
+        // 不中止事务，已推理结果照常保存。
+        db.session.insertedTags.put("月夜", Map.of(
+                "id", 555L, "normalized_name", "月夜",
+                "display_name", "月夜", "created_at", 1L));
+        db.session.queryResults.add(List.of());
+        var store = new SmartTagStore(db);
+        store.saveResult(42L, new SmartTagService.SmartTagResult(
+                List.of("月夜"), "月夜下的猫", 0.9), SmartTagStore.SOURCE_AI, null);
+        assertEquals(1, db.session.insertedTags.size(), "不产生重复词条");
+        boolean linkedToWinner = db.session.insertedValues.stream()
+                .anyMatch(v -> Long.valueOf(555L).equals(v.get("tag_id")));
+        assertTrue(linkedToWinner, "关系行指向先到者词条");
+    }
+
     // —— 边缘：业务错误保留原因键 ——
 
     @Test
