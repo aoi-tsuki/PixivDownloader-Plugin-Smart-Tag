@@ -28,9 +28,10 @@ class SmartTagStoreTest {
     /** 只实现 Store 用到的方法的假会话；query 按测试预置的队列依次返回。 */
     private static final class FakeSession implements DatabaseSession {
         final Deque<List<Map<String, Object>>> queryResults = new ArrayDeque<>();
-        final List<String> inserts = new ArrayList<>();
+        final List<String> inserts = new java.util.concurrent.CopyOnWriteArrayList<>();
         final List<Expression> deleteWheres = new ArrayList<>();
-        final List<Map<String, Object>> insertedValues = new ArrayList<>();
+        final List<Map<String, Object>> insertedValues =
+                new java.util.concurrent.CopyOnWriteArrayList<>();
         String failOnInsertTable;
         long nextId = 100L;
         final Map<String, Map<String, Object>> insertedTags = new java.util.HashMap<>();

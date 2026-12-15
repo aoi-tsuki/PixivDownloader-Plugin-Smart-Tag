@@ -92,8 +92,9 @@ final class SmartTagTestFakes {
         }
         final Deque<List<Map<String, Object>>> queryResults = new ArrayDeque<>();
         final List<Query> queries = new ArrayList<>();
-        final List<String> inserts = new ArrayList<>();
-        final List<Map<String, Object>> insertedValues = new ArrayList<>();
+        final List<String> inserts = new java.util.concurrent.CopyOnWriteArrayList<>();
+        final List<Map<String, Object>> insertedValues =
+                new java.util.concurrent.CopyOnWriteArrayList<>();
         final List<String> deletes = new ArrayList<>();
         final List<Expression> deleteWheres = new ArrayList<>();
         String failOnInsertTable;
