@@ -330,12 +330,19 @@ public class SmartTagController implements DisposableBean {
         // 两边 overwrite=false 时不会各写一份、调用两次模型。
         synchronized (artworkLock(artworkId)) {
             try {
+                // 等待作品锁期间可能关掉开关 / 插件开始停止：模型调用前复查。
+                requireEnabled();
+                requireNotStopping();
                 if (!overwrite && !store.tagsForArtwork(artworkId).isEmpty()) {
                     throw new SmartTagApiException(HttpStatus.CONFLICT,
                             "smart-tag.already-tagged");
                 }
                 var input = toInput(artworkId);
+                requireEnabled();
+                requireNotStopping();
                 var result = service.tagOne(input);
+                requireEnabled();
+                requireNotStopping();
                 if (overwrite) {
                     // 同一事务里替换 AI 标签：人工标签保留，写入失败整笔回滚。
                     store.replaceAiResult(artworkId, result, null);
@@ -508,52 +515,56 @@ public class SmartTagController implements DisposableBean {
             @ApiResponse(responseCode = "503", content = @Content(mediaType = "application/json", schema = @Schema(implementation = ApiErrorResponse.Basic.class)),
                     description = "Error response")})
     public JobAccepted resumeJob(@PathVariable("jobId") String jobId) {
-        requireEnabled();
-        requireNotStopping();
-        var existing = loadJobOr404(jobId);
-        requireResumable(existing);
-        // 原子取得执行权：并发恢复只有一个能入队，其余直接报 running，
-        // 不会各自拿旧检查点重复执行、重复调用模型。
-        if (!runningJobs.add(jobId)) {
-            return new JobAccepted(jobId, "running");
-        }
-        try {
-            // 取得执行权后重读检查点，以最新进度为准（不信任取得前的读数）。
-            var job = loadJobOr404(jobId);
-            requireResumable(job);
-            checkpointErrors.remove(jobId);
-            cancelledJobs.remove(jobId);
-            String fingerprint = job.fingerprint();
-            if (fingerprint == null || fingerprint.isBlank()) {
-                try {
-                    fingerprint = service.currentFingerprint();
-                } catch (ServiceAccessException e) {
-                    throw new SmartTagApiException(HttpStatus.SERVICE_UNAVAILABLE,
-                            "smart-tag.provider-unavailable", e);
-                }
-                if (fingerprint == null) {
-                    throw new SmartTagApiException(HttpStatus.SERVICE_UNAVAILABLE,
-                            "smart-tag.config-unverifiable");
-                }
+        // 与取消 / 孤儿判定共享任务状态锁：取得执行权、落库 running、
+        // 入队都在锁内，查询的孤儿标记不会覆盖刚受理的恢复。
+        synchronized (jobStateLock(jobId)) {
+            requireEnabled();
+            requireNotStopping();
+            var existing = loadJobOr404(jobId);
+            requireResumable(existing);
+            // 原子取得执行权：并发恢复只有一个能入队，其余直接报 running，
+            // 不会各自拿旧检查点重复执行、重复调用模型。
+            if (!runningJobs.add(jobId)) {
+                return new JobAccepted(jobId, "running");
             }
-            // 先把 running 与固定指纹落库再入队：恢复返回后立刻查询
-            // （哪怕首件推理还没完成）也应看到正在执行，而不是旧的
-            // paused 让页面停轮询；重启后指纹也不会丢。
-            var running = new SmartTagStore.SmartTagJob(job.jobId(), job.cursorArtworkId(),
-                    fingerprint, "running", null, System.currentTimeMillis(),
-                    job.artworkIds(), job.overwrite(), job.nextIndex());
             try {
-                store.saveJobCheckpoint(running);
-            } catch (SQLException e) {
-                throw unavailable(e);
+                // 取得执行权后重读检查点，以最新进度为准（不信任取得前的读数）。
+                var job = loadJobOr404(jobId);
+                requireResumable(job);
+                checkpointErrors.remove(jobId);
+                cancelledJobs.remove(jobId);
+                String fingerprint = job.fingerprint();
+                if (fingerprint == null || fingerprint.isBlank()) {
+                    try {
+                        fingerprint = service.currentFingerprint();
+                    } catch (ServiceAccessException e) {
+                        throw new SmartTagApiException(HttpStatus.SERVICE_UNAVAILABLE,
+                                "smart-tag.provider-unavailable", e);
+                    }
+                    if (fingerprint == null) {
+                        throw new SmartTagApiException(HttpStatus.SERVICE_UNAVAILABLE,
+                                "smart-tag.config-unverifiable");
+                    }
+                }
+                // 先把 running 与固定指纹落库再入队：恢复返回后立刻查询
+                // （哪怕首件推理还没完成）也应看到正在执行，而不是旧的
+                // paused 让页面停轮询；重启后指纹也不会丢。
+                var running = new SmartTagStore.SmartTagJob(job.jobId(), job.cursorArtworkId(),
+                        fingerprint, "running", null, System.currentTimeMillis(),
+                        job.artworkIds(), job.overwrite(), job.nextIndex());
+                try {
+                    store.saveJobCheckpoint(running);
+                } catch (SQLException e) {
+                    throw unavailable(e);
+                }
+                String status = enqueue(running, fingerprint);
+                log.info("smart-tag job {} resume status={} nextIndex={}",
+                        jobId, status, running.nextIndex());
+                return new JobAccepted(jobId, status);
+            } catch (RuntimeException e) {
+                runningJobs.remove(jobId);
+                throw e;
             }
-            String status = enqueue(running, fingerprint);
-            log.info("smart-tag job {} resume status={} nextIndex={}",
-                    jobId, status, running.nextIndex());
-            return new JobAccepted(jobId, status);
-        } catch (RuntimeException e) {
-            runningJobs.remove(jobId);
-            throw e;
         }
     }
 
@@ -651,13 +662,25 @@ public class SmartTagController implements DisposableBean {
                 // 持久 running 但本进程没有执行者：检查点写入失败后
                 // 重启、或旧实例遗留。明确标为中断并尽量落盘，
                 // 不再假装正在运行；恢复可能重复调用模型，页面会提示。
-                var interrupted = new SmartTagStore.SmartTagJob(job.jobId(),
-                        job.cursorArtworkId(), job.fingerprint(), "paused",
-                        "smart-tag.interrupted", System.currentTimeMillis(),
-                        job.artworkIds(), job.overwrite(), job.nextIndex());
-                checkpoint(job, job.nextIndex(), job.fingerprint(), "paused",
-                        "smart-tag.interrupted", job.cursorArtworkId());
-                return interrupted;
+                // 与恢复共享任务状态锁并在锁内重读：等待期间任务已被
+                // 恢复受理时不拿旧快照覆盖正在执行的任务。
+                synchronized (jobStateLock(jobId)) {
+                    var fresh = store.loadJob(jobId);
+                    if (fresh != null && "running".equals(fresh.status())
+                            && !runningJobs.contains(jobId)) {
+                        var interrupted = new SmartTagStore.SmartTagJob(
+                                fresh.jobId(), fresh.cursorArtworkId(),
+                                fresh.fingerprint(), "paused",
+                                "smart-tag.interrupted",
+                                System.currentTimeMillis(), fresh.artworkIds(),
+                                fresh.overwrite(), fresh.nextIndex());
+                        checkpoint(fresh, fresh.nextIndex(), fresh.fingerprint(),
+                                "paused", "smart-tag.interrupted",
+                                fresh.cursorArtworkId());
+                        return interrupted;
+                    }
+                    return fresh == null ? job : fresh;
+                }
             }
             if (checkpointError != null && "running".equals(job.status())) {
                 // 检查点写失败后任务已停止推进，但库里仍是旧 running；
@@ -701,6 +724,7 @@ public class SmartTagController implements DisposableBean {
                 return "paused";
             }
             registeredTasks.put(job.jobId(), registered);
+            jobTask.registered = registered;
         }
         Runnable delegate = registered != null ? registered : jobTask;
         var future = new FutureTask<Void>(delegate, null) {
@@ -715,6 +739,7 @@ public class SmartTagController implements DisposableBean {
             }
         };
         jobFutures.put(job.jobId(), future);
+        jobTask.future = future;
         try {
             jobs.execute(future);
         } catch (RejectedExecutionException e) {
@@ -745,6 +770,9 @@ public class SmartTagController implements DisposableBean {
         private final SmartTagStore.SmartTagJob job;
         private final String expectedFingerprint;
         private final AtomicBoolean claimed = new AtomicBoolean();
+        /** 本次执行的句柄：清理时条件移除，不误删新一次执行的句柄。 */
+        volatile FutureTask<?> future;
+        volatile PluginRuntimeTask registered;
 
         private JobTask(SmartTagStore.SmartTagJob job, String expectedFingerprint) {
             this.job = job;
@@ -754,7 +782,7 @@ public class SmartTagController implements DisposableBean {
         @Override
         public void run() {
             if (claimed.compareAndSet(false, true)) {
-                runJob(job, expectedFingerprint);
+                runJob(job, expectedFingerprint, this);
             }
         }
 
@@ -766,8 +794,12 @@ public class SmartTagController implements DisposableBean {
                     expectedFingerprint != null ? expectedFingerprint : job.fingerprint(),
                     "paused", reason, job.cursorArtworkId());
             runningJobs.remove(job.jobId());
-            jobFutures.remove(job.jobId());
-            registeredTasks.remove(job.jobId());
+            if (future != null) {
+                jobFutures.remove(job.jobId(), future);
+            }
+            if (registered != null) {
+                registeredTasks.remove(job.jobId(), registered);
+            }
             log.info("smart-tag job {} paused {} before start", job.jobId(), reason);
         }
     }
@@ -779,7 +811,8 @@ public class SmartTagController implements DisposableBean {
      * 结果未落库，恢复重试可能再次调用模型并产生费用，明确告知用户，
      * 不承诺不重复计费。
      */
-    private void runJob(SmartTagStore.SmartTagJob job, String expectedFingerprint) {
+    private void runJob(SmartTagStore.SmartTagJob job, String expectedFingerprint,
+                        JobTask task) {
         String jobId = job.jobId();
         var artworkIds = job.artworkIds();
         boolean overwrite = job.overwrite();
@@ -984,8 +1017,12 @@ public class SmartTagController implements DisposableBean {
             }
         } finally {
             runningJobs.remove(jobId);
-            jobFutures.remove(jobId);
-            registeredTasks.remove(jobId);
+            if (task.future != null) {
+                jobFutures.remove(jobId, task.future);
+            }
+            if (task.registered != null) {
+                registeredTasks.remove(jobId, task.registered);
+            }
             cancelledJobs.remove(jobId);
         }
     }
@@ -1040,6 +1077,11 @@ public class SmartTagController implements DisposableBean {
                 // 终态不回退：迟到的取消 / 暂停写入不能覆盖已完成检查点。
                 return false;
             }
+            if ("smart-tag.interrupted".equals(error)
+                    && runningJobs.contains(job.jobId())) {
+                // 孤儿判定基于旧快照时不覆盖已被恢复受理的执行中任务。
+                return false;
+            }
             if ("done".equals(status) && cancelledJobs.contains(job.jobId())) {
                 status = "paused";
                 error = "smart-tag.cancelled";
@@ -1049,6 +1091,9 @@ public class SmartTagController implements DisposableBean {
                         fingerprint, status, error, System.currentTimeMillis(),
                         job.artworkIds(), job.overwrite(), nextIndex));
                 if ("done".equals(status)) {
+                    if (completedJobs.size() > 4096) {
+                        completedJobs.clear();
+                    }
                     completedJobs.add(job.jobId());
                     checkpointErrors.remove(job.jobId());
                 } else if ("failed".equals(status) || "paused".equals(status)) {

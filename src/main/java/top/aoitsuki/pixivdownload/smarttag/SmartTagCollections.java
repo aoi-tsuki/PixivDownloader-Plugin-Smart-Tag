@@ -168,9 +168,11 @@ public final class SmartTagCollections {
         if (!filter.hasSmartTagFilter()) {
             return new SmartTagMatch(null, Set.of());
         }
+        // 词表只扫一次，全部名称在内存里匹配，不逐标签全量扫。
+        var vocabulary = store.listTags();
         Set<Long> include = null;
         for (String name : filter.allTags()) {
-            var tagIds = tagIdsOf(name);
+            var tagIds = tagIdsOf(name, vocabulary);
             if (tagIds.isEmpty()) {
                 return new SmartTagMatch(Set.of(), Set.of());
             }
@@ -187,7 +189,7 @@ public final class SmartTagCollections {
         if (!filter.anyTags().isEmpty()) {
             Set<Long> any = new HashSet<>();
             for (String name : filter.anyTags()) {
-                for (long tagId : tagIdsOf(name)) {
+                for (long tagId : tagIdsOf(name, vocabulary)) {
                     any.addAll(store.artworkIdsForTag(tagId));
                 }
             }
@@ -198,7 +200,7 @@ public final class SmartTagCollections {
         }
         Set<Long> exclude = new HashSet<>();
         for (String name : filter.notTags()) {
-            for (long tagId : tagIdsOf(name)) {
+            for (long tagId : tagIdsOf(name, vocabulary)) {
                 exclude.addAll(store.artworkIdsForTag(tagId));
             }
         }
@@ -209,8 +211,15 @@ public final class SmartTagCollections {
      * 按名称取全部匹配词条 id（归一化名称或当前显示名，Unicode 归一化）：
      * 标签改名后按新显示名也能筛到；重名时全部返回、取并集。
      */
-    private List<Long> tagIdsOf(String name) throws SQLException {
-        return store.findTagsByName(name).stream()
+    private static List<Long> tagIdsOf(String name,
+                                       List<SmartTagStore.SmartTag> vocabulary) {
+        String wanted = SmartTagStore.normalize(name);
+        if (wanted.isEmpty()) {
+            return List.of();
+        }
+        return vocabulary.stream()
+                .filter(tag -> tag.normalizedName().equals(wanted)
+                        || SmartTagStore.normalize(tag.displayName()).equals(wanted))
                 .map(SmartTagStore.SmartTag::id).toList();
     }
 

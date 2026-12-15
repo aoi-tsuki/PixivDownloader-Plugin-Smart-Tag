@@ -540,9 +540,17 @@ final class SmartTagTestFakes {
                     inferStatus == Status.OK ? json : null, "stop", null, null, null);
         }
 
+        boolean throwOnClose;
+
         @Override
         public void close(java.util.UUID media) {
             closeCalls++;
+            if (throwOnClose) {
+                throw new top.sywyar.pixivdownload.plugin.api.service
+                        .ServiceAccessException(
+                        top.sywyar.pixivdownload.plugin.api.service
+                                .ServiceAccessException.Reason.INVOCATION_FAILED);
+            }
         }
     }
 

@@ -62,13 +62,13 @@ public class SmartTagCollectionController {
             @ApiResponse(responseCode = "503", content = @Content(mediaType = "application/json", schema = @Schema(implementation = ApiErrorResponse.Basic.class)),
                     description = "Error")})
     public PagedResult<WorkSummary> search(
-            @Parameter(description = "Error")
+            @Parameter(description = "Tags that must all match, comma-separated; URL-encode commas inside a tag name")
             @RequestParam(value = "tags", required = false) String tags,
-            @Parameter(description = "Error")
+            @Parameter(description = "Any of these tags, comma-separated")
             @RequestParam(value = "anyTags", required = false) String anyTags,
-            @Parameter(description = "Error")
+            @Parameter(description = "Exclude these tags, comma-separated")
             @RequestParam(value = "notTags", required = false) String notTags,
-            @Parameter(description = "Error")
+            @Parameter(description = "Author ids, comma-separated; empty segments ignored")
             @RequestParam(value = "authorIds", required = false) String authorIds,
             @RequestParam(value = "authorNames", required = false) String authorNames,
             @RequestParam(value = "ai", required = false, defaultValue = "any") String ai,
@@ -118,12 +118,17 @@ public class SmartTagCollectionController {
         return List.copyOf(out);
     }
 
+    /**
+     * 逗号分隔拆分；每段做 URL 解码，标签名本身含逗号时调用方把逗号
+     * 编码为 %2C 即可达（页面对已知词表名整体编码）。
+     */
     private static List<String> split(String value) {
         if (value == null || value.isBlank()) {
             return List.of();
         }
         return List.of(value.split(",")).stream()
-                .map(s -> s.strip())
+                .map(s -> java.net.URLDecoder.decode(s.strip(),
+                        java.nio.charset.StandardCharsets.UTF_8))
                 .filter(s -> !s.isEmpty())
                 .toList();
     }

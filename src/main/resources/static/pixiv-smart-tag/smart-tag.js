@@ -73,12 +73,14 @@
     .catch(function () { /* 取不到设置时保持页面默认（不覆盖） */ });
 
   // —— 标签词表：给筛选框提供显示名 / 原始名称候选 ——
+  var knownTagNames = {};
   request("/api/plugins/smart-tag/tags/vocabulary")
     .then(function (tags) {
       var list = $("smartTagVocabulary");
       (tags || []).forEach(function (tag) {
         [tag.displayName, tag.normalizedName].forEach(function (name) {
           if (name) {
+            knownTagNames[name] = true;
             var option = document.createElement("option");
             option.value = name;
             list.appendChild(option);
@@ -274,11 +276,23 @@
   var prevButton = $("filterPrev");
   var nextButton = $("filterNext");
 
+  // 筛选输入拆词：整体是已知词表名（含逗号的标签）时不拆，
+  // 每词 URL 编码后逗号连接，含逗号标签名也可达。
+  function encodeTagFilter(value) {
+    var trimmed = value.trim();
+    if (!trimmed) { return ""; }
+    var tokens = knownTagNames[trimmed]
+      ? [trimmed]
+      : trimmed.split(",").map(function (s) { return s.trim(); })
+          .filter(function (s) { return s; });
+    return tokens.map(encodeURIComponent).join(",");
+  }
+
   function runFilter(page) {
     var params = new URLSearchParams();
-    if ($("filterAll").value.trim()) params.set("tags", $("filterAll").value.trim());
-    if ($("filterAny").value.trim()) params.set("anyTags", $("filterAny").value.trim());
-    if ($("filterNot").value.trim()) params.set("notTags", $("filterNot").value.trim());
+    if ($("filterAll").value.trim()) params.set("tags", encodeTagFilter($("filterAll").value));
+    if ($("filterAny").value.trim()) params.set("anyTags", encodeTagFilter($("filterAny").value));
+    if ($("filterNot").value.trim()) params.set("notTags", encodeTagFilter($("filterNot").value));
     if ($("filterAuthor").value.trim()) params.set("authorNames", $("filterAuthor").value.trim());
     params.set("ai", $("filterAi").value);
     params.set("page", String(page));

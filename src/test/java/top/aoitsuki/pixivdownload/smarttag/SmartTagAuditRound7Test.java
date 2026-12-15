@@ -232,6 +232,7 @@ class SmartTagAuditRound7Test {
         var meta = new SmartTagTestFakes.FakeMetadata();
         var c = controller(db, ai, meta);
         db.session.queryResults.add(List.of(jobRow("job-orphan", "running", "", 0)));
+        db.session.queryResults.add(List.of(jobRow("job-orphan", "running", "", 0)));
         var job = c.jobStatus("job-orphan");
         assertEquals("paused", job.status());
         assertEquals("smart-tag.interrupted", job.error());
@@ -320,6 +321,62 @@ class SmartTagAuditRound7Test {
         boolean linkedToWinner = db.session.insertedValues.stream()
                 .anyMatch(v -> Long.valueOf(555L).equals(v.get("tag_id")));
         assertTrue(linkedToWinner, "关系行指向先到者词条");
+    }
+
+    // —— 自查批：围栏 JSON / NFKC / close 失败 / 孤儿与恢复竞态 ——
+
+    @Test
+    void fencedAndPrefixedJsonParses() {
+        var fenced = SmartTagService.SmartTagResult.parse(
+                "```json\n{\"tags\": [\"月夜\"], \"summary\": \"s\","
+                        + " \"confidence\": 0.5}\n```", 8);
+        assertEquals(List.of("月夜"), fenced.tags());
+        var prefixed = SmartTagService.SmartTagResult.parse(
+                "好的，结果如下：{\"tags\": [\"猫\"], \"summary\": \"s\","
+                        + " \"confidence\": 0.5} 以上。", 8);
+        assertEquals(List.of("猫"), prefixed.tags());
+    }
+
+    @Test
+    void normalizeUnifiesUnicodeForms() {
+        assertEquals(SmartTagStore.normalize("Été"),
+                SmartTagStore.normalize("E\u0301te\u0301"));
+        assertEquals("cat", SmartTagStore.normalize("Ｃａｔ"));
+    }
+
+    @Test
+    void mediaCloseFailureDoesNotMaskResult() throws Exception {
+        var ai = new SmartTagTestFakes.FakeAi();
+        ai.fingerprint = "mm-fp-1";
+        var multimodal = new SmartTagTestFakes.FakeMultimodal();
+        multimodal.throwOnClose = true;
+        var service = new SmartTagService(ai,
+                new SmartTagTestFakes.FakeServices(multimodal));
+        var session = service.beginBatch("mm-fp-1");
+        var result = session.tagOne(new SmartTagService.SmartTagInput(
+                42L, "月夜", "", List.of(), "画师A",
+                new SmartTagService.SmartTagInput.Image("image/jpeg",
+                        new byte[] {1, 2, 3})));
+        assertTrue(result.tags().contains("月夜"));
+        assertEquals(1, multimodal.closeCalls);
+    }
+
+    @Test
+    void jobStatusAfterResumeClaimStaysRunning() throws Exception {
+        var db = new SmartTagTestFakes.FakeDatabase();
+        var ai = new SmartTagTestFakes.FakeAi();
+        ai.entered = new CountDownLatch(1);
+        ai.release = new CountDownLatch(1);
+        var meta = new SmartTagTestFakes.FakeMetadata();
+        meta.put(42L, "月夜", "画师A");
+        var c = controller(db, ai, meta);
+        var job = c.startJob(new SmartTagController.StartJobRequest(List.of(42L), false));
+        assertTrue(ai.entered.await(5, TimeUnit.SECONDS));
+        // 执行中查询：孤儿判定不触发，状态保持 running 不被标 interrupted。
+        db.session.queryResults.add(List.of(jobRow(job.jobId(), "running", "", 0)));
+        assertEquals("running", c.jobStatus(job.jobId()).status());
+        ai.release.countDown();
+        assertTrue(awaitJob(db, job.jobId(), "done"));
     }
 
     // —— 边缘：业务错误保留原因键 ——

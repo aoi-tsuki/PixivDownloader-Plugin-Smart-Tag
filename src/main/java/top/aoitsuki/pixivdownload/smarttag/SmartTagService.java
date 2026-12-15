@@ -40,6 +40,9 @@ import java.util.Objects;
  */
 public class SmartTagService {
 
+    private static final org.slf4j.Logger log =
+            org.slf4j.LoggerFactory.getLogger(SmartTagService.class);
+
     public static final String CALL_TYPE = "smart-tag.v1";
 
     private final AiChatClient ai;
@@ -304,10 +307,10 @@ public class SmartTagService {
                 try {
                     inference.close(upload.media());
                 } catch (ServiceAccessException failure) {
-                    // 提供者已撤回时句柄随之失效，关闭失败不掩盖推理结果。
-                    if (failure.reason() != ServiceAccessException.Reason.UNAVAILABLE) {
-                        throw failure;
-                    }
+                    // 关闭句柄失败不掩盖推理结果：结果已拿到（或降级信号
+                    // 已决定），抛错会丢已付费结果、恢复重复计费。
+                    log.warn("smart-tag media close failed reason={}",
+                            failure.reason());
                 }
             }
         }
@@ -375,6 +378,17 @@ public class SmartTagService {
     public record SmartTagResult(List<String> tags, String summary, double confidence) {
         private static final ObjectMapper MAPPER = new ObjectMapper();
 
+        /**
+         * 提取 JSON 对象文本：容忍 ```json 围栏与前后缀说明文字
+         * （不遵守 JSON 模式的服务商常这样输出），取首个 { 到末个 }。
+         */
+        private static String extractJsonObject(String content) {
+            int start = content.indexOf('{');
+            int end = content.lastIndexOf('}');
+            return start >= 0 && end > start
+                    ? content.substring(start, end + 1) : content;
+        }
+
         static SmartTagResult parse(AiChatResult aiResult, int maxTags) {
             return parse(aiResult == null ? null : aiResult.content(), maxTags);
         }
@@ -385,7 +399,7 @@ public class SmartTagService {
             }
             final JsonNode root;
             try {
-                root = MAPPER.readTree(content);
+                root = MAPPER.readTree(extractJsonObject(content));
             } catch (JacksonException e) {
                 throw new IllegalArgumentException("smart-tag.bad-ai-json", e);
             }

@@ -114,12 +114,16 @@ public final class SmartTagStore {
         }
     }
 
-    /** 标签归一化：去空白、按小写去重（中文不受影响），与解析侧保持一致。 */
+    /**
+     * 标签归一化：NFKC 统一组合/分解式与全角半角（Été 两种形态、
+     * 全角 Ｃａｔ 与 cat 归同一词条），再去空白转小写。
+     */
     public static String normalize(String tag) {
         if (tag == null) {
             return "";
         }
-        return tag.strip().toLowerCase(java.util.Locale.ROOT);
+        return java.text.Normalizer.normalize(tag, java.text.Normalizer.Form.NFKC)
+                .strip().toLowerCase(java.util.Locale.ROOT);
     }
 
     /** 列出全部标签词，按归一化名称排序（分页读完，不静默截断）。 */
