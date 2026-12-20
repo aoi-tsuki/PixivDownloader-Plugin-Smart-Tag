@@ -206,7 +206,9 @@ public class SmartTagController implements DisposableBean {
     }
 
     /** 本进程已确认完成的任务：终态检查点不被迟到写入回退。 */
-    private final Set<String> completedJobs = ConcurrentHashMap.newKeySet();
+    // 插入顺序集合：超限时淘汰的确实是最旧的终态守卫；访问持集合锁。
+    private final Set<String> completedJobs =
+            java.util.Collections.synchronizedSet(new java.util.LinkedHashSet<>());
 
     private Object artworkLock(long artworkId) {
         return artworkStripes[(int) ((artworkId ^ (artworkId >>> 16)) & 63)];
@@ -1091,15 +1093,17 @@ public class SmartTagController implements DisposableBean {
                         fingerprint, status, error, System.currentTimeMillis(),
                         job.artworkIds(), job.overwrite(), nextIndex));
                 if ("done".equals(status)) {
-                    if (completedJobs.size() > 4096) {
-                        // 只淘汰最旧四分之一，不整表清掉终态防回退守卫。
-                        var it = completedJobs.iterator();
-                        for (int i = 0; i < 1024 && it.hasNext(); i++) {
-                            it.next();
-                            it.remove();
+                    synchronized (completedJobs) {
+                        if (completedJobs.size() > 4096) {
+                            // 只淘汰最旧四分之一，不整表清掉终态守卫。
+                            var it = completedJobs.iterator();
+                            for (int i = 0; i < 1024 && it.hasNext(); i++) {
+                                it.next();
+                                it.remove();
+                            }
                         }
+                        completedJobs.add(job.jobId());
                     }
-                    completedJobs.add(job.jobId());
                     checkpointErrors.remove(job.jobId());
                 } else if ("failed".equals(status) || "paused".equals(status)) {
                     // 终态 / 暂停原因已持久化，内存诊断记录及时回收。

@@ -393,7 +393,7 @@ public class SmartTagService {
                             .without(tools.jackson.databind.DeserializationFeature
                                     .FAIL_ON_TRAILING_TOKENS)
                             .readTree(content.substring(start));
-                    if (node != null && node.isObject() && node.has("tags")) {
+                    if (node != null && node.isObject() && hasUsableTags(node)) {
                         return node;
                     }
                 } catch (JacksonException ignored) {
@@ -401,6 +401,21 @@ public class SmartTagService {
                 }
             }
             throw new IllegalArgumentException("smart-tag.bad-ai-json");
+        }
+
+        /** 候选对象须含可用标签数组，示例对象 {"tags": []} 不算。 */
+        private static boolean hasUsableTags(JsonNode node) {
+            var tags = node.get("tags");
+            if (tags == null || !tags.isArray()) {
+                return false;
+            }
+            for (var tag : tags) {
+                if (tag.isTextual()
+                        && !SmartTagStore.normalize(tag.asString()).isEmpty()) {
+                    return true;
+                }
+            }
+            return false;
         }
 
         static SmartTagResult parse(AiChatResult aiResult, int maxTags) {
@@ -424,7 +439,10 @@ public class SmartTagService {
                         continue;
                     }
                     var tag = node.asString().strip();
-                    if (tag.isEmpty() || !seen.add(SmartTagStore.normalize(tag))) {
+                    String normalized = SmartTagStore.normalize(tag);
+                    // 归一化后为空（如不换行空格）跳过，不占名额、
+                    // 不让付费结果落库时整件被静默丢弃。
+                    if (normalized.isEmpty() || !seen.add(normalized)) {
                         continue;
                     }
                     tags.add(tag);

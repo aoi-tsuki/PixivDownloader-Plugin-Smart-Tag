@@ -404,6 +404,22 @@ class SmartTagAuditRound7Test {
         assertEquals(List.of("Ｃａｔ", "猫"), result.tags());
     }
 
+    @Test
+    void exampleObjectWithEmptyTagsDoesNotBlockRealObject() {
+        var result = SmartTagService.SmartTagResult.parse(
+                "示例 {\"tags\": []}，结果：{\"tags\": [\"月夜\"],"
+                        + " \"summary\": \"s\", \"confidence\": 0.5}", 8);
+        assertEquals(List.of("月夜"), result.tags());
+    }
+
+    @Test
+    void blankNormalizedTagSkipped() {
+        var result = SmartTagService.SmartTagResult.parse(
+                "{\"tags\": [\"\\u00a0\", \"猫\"],"
+                        + " \"summary\": \"s\", \"confidence\": 0.5}", 8);
+        assertEquals(List.of("猫"), result.tags());
+    }
+
     // —— 边缘：业务错误保留原因键 ——
 
     @Test
