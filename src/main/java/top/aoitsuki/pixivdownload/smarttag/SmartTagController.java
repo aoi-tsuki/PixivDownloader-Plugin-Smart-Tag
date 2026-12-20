@@ -1092,7 +1092,12 @@ public class SmartTagController implements DisposableBean {
                         job.artworkIds(), job.overwrite(), nextIndex));
                 if ("done".equals(status)) {
                     if (completedJobs.size() > 4096) {
-                        completedJobs.clear();
+                        // 只淘汰最旧四分之一，不整表清掉终态防回退守卫。
+                        var it = completedJobs.iterator();
+                        for (int i = 0; i < 1024 && it.hasNext(); i++) {
+                            it.next();
+                            it.remove();
+                        }
                     }
                     completedJobs.add(job.jobId());
                     checkpointErrors.remove(job.jobId());

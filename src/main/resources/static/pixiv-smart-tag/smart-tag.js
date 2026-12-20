@@ -73,7 +73,7 @@
     .catch(function () { /* 取不到设置时保持页面默认（不覆盖） */ });
 
   // —— 标签词表：给筛选框提供显示名 / 原始名称候选 ——
-  var knownTagNames = {};
+  var knownTagNames = Object.create(null);
   request("/api/plugins/smart-tag/tags/vocabulary")
     .then(function (tags) {
       var list = $("smartTagVocabulary");

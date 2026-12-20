@@ -119,16 +119,17 @@ public class SmartTagCollectionController {
     }
 
     /**
-     * 逗号分隔拆分；每段做 URL 解码，标签名本身含逗号时调用方把逗号
-     * 编码为 %2C 即可达（页面对已知词表名整体编码）。
+     * 逗号分隔拆分。参数到这里已被服务端解码一次，不再做 URL 解码
+     * （否则 C++ 的 + 变空格、100% 抛错）；只把 %2C 还原为逗号，
+     * 标签名本身含逗号时调用方把逗号编码为 %2C 即可达
+     * （页面对已知词表名整体编码）。
      */
-    private static List<String> split(String value) {
+    static List<String> split(String value) {
         if (value == null || value.isBlank()) {
             return List.of();
         }
         return List.of(value.split(",")).stream()
-                .map(s -> java.net.URLDecoder.decode(s.strip(),
-                        java.nio.charset.StandardCharsets.UTF_8))
+                .map(s -> s.strip().replaceAll("(?i)%2c", ","))
                 .filter(s -> !s.isEmpty())
                 .toList();
     }

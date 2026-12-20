@@ -379,14 +379,28 @@ public class SmartTagService {
         private static final ObjectMapper MAPPER = new ObjectMapper();
 
         /**
-         * 提取 JSON 对象文本：容忍 ```json 围栏与前后缀说明文字
-         * （不遵守 JSON 模式的服务商常这样输出），取首个 { 到末个 }。
+         * 解析 JSON 对象：容忍 ```json 围栏与前后缀说明文字（不遵守
+         * JSON 模式的服务商常这样输出）。逐个 { 作为候选起点尝试，
+         * 前缀里的 {示例} 不会挡住真正的对象；取第一个能解析成
+         * 含 tags 的对象。
          */
-        private static String extractJsonObject(String content) {
-            int start = content.indexOf('{');
-            int end = content.lastIndexOf('}');
-            return start >= 0 && end > start
-                    ? content.substring(start, end + 1) : content;
+        private static JsonNode readJsonObject(String content) {
+            for (int start = content.indexOf('{'); start >= 0;
+                    start = content.indexOf('{', start + 1)) {
+                try {
+                    // 只读第一个完整对象，后缀文字不影响解析。
+                    var node = MAPPER.reader()
+                            .without(tools.jackson.databind.DeserializationFeature
+                                    .FAIL_ON_TRAILING_TOKENS)
+                            .readTree(content.substring(start));
+                    if (node != null && node.isObject() && node.has("tags")) {
+                        return node;
+                    }
+                } catch (JacksonException ignored) {
+                    // 不是这个起点，试下一个 {
+                }
+            }
+            throw new IllegalArgumentException("smart-tag.bad-ai-json");
         }
 
         static SmartTagResult parse(AiChatResult aiResult, int maxTags) {
@@ -397,16 +411,9 @@ public class SmartTagService {
             if (content == null || content.isBlank()) {
                 throw new IllegalArgumentException("smart-tag.empty-ai-result");
             }
-            final JsonNode root;
-            try {
-                root = MAPPER.readTree(extractJsonObject(content));
-            } catch (JacksonException e) {
-                throw new IllegalArgumentException("smart-tag.bad-ai-json", e);
-            }
-            if (!root.isObject()) {
-                throw new IllegalArgumentException("smart-tag.bad-ai-json");
-            }
-            // 标签：去空白、按小写去重（中文不受影响）、保留首次出现顺序，
+            final JsonNode root = readJsonObject(content);
+            // 标签：去空白、按归一化名去重（NFKC + 小写，与落库一致，
+            // Ｃａｔ 与 cat 不重复占名额）、保留首次出现顺序，
             // 最多保留设置里的 maxTags 个。
             var seen = new LinkedHashSet<String>();
             var tags = new ArrayList<String>();
@@ -417,7 +424,7 @@ public class SmartTagService {
                         continue;
                     }
                     var tag = node.asString().strip();
-                    if (tag.isEmpty() || !seen.add(tag.toLowerCase(java.util.Locale.ROOT))) {
+                    if (tag.isEmpty() || !seen.add(SmartTagStore.normalize(tag))) {
                         continue;
                     }
                     tags.add(tag);

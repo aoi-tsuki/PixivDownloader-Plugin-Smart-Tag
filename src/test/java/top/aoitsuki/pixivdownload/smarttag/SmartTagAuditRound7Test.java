@@ -379,6 +379,31 @@ class SmartTagAuditRound7Test {
         assertTrue(awaitJob(db, job.jobId(), "done"));
     }
 
+    @Test
+    void collectionSplitDoesNotDoubleDecode() {
+        assertEquals(List.of("C++"), SmartTagCollectionController.split("C++"));
+        assertEquals(List.of("100%"), SmartTagCollectionController.split("100%"));
+        assertEquals(List.of("a,b", "猫"),
+                SmartTagCollectionController.split("a%2Cb,猫"));
+    }
+
+    @Test
+    void jsonPrefixBracesDoNotBlockRealObject() {
+        var result = SmartTagService.SmartTagResult.parse(
+                "格式示例 {示例}，结果：{\"tags\": [\"月夜\"],"
+                        + " \"summary\": \"s\", \"confidence\": 0.5} 完}",
+                8);
+        assertEquals(List.of("月夜"), result.tags());
+    }
+
+    @Test
+    void aiTagsDedupeByNormalizedName() {
+        var result = SmartTagService.SmartTagResult.parse(
+                "{\"tags\": [\"Ｃａｔ\", \"cat\", \"猫\"],"
+                        + " \"summary\": \"s\", \"confidence\": 0.5}", 8);
+        assertEquals(List.of("Ｃａｔ", "猫"), result.tags());
+    }
+
     // —— 边缘：业务错误保留原因键 ——
 
     @Test
