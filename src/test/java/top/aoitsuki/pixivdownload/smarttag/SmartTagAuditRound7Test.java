@@ -420,6 +420,29 @@ class SmartTagAuditRound7Test {
         assertEquals(List.of("猫"), result.tags());
     }
 
+    @Test
+    void nestedExampleObjectDoesNotReplaceRealResult() {
+        var result = SmartTagService.SmartTagResult.parse(
+                "示例 {\"example\":{\"tags\":[\"x\"]}}"
+                        + " 结果 {\"tags\":[\"real\"],\"confidence\":0.9}", 8);
+        assertEquals(List.of("real"), result.tags());
+    }
+
+    @Test
+    void invalidConfidenceExampleDoesNotBlockRealResult() {
+        var result = SmartTagService.SmartTagResult.parse(
+                "{\"tags\":[\"x\"],\"confidence\":2}"
+                        + " {\"tags\":[\"real\"],\"confidence\":0.9}", 8);
+        assertEquals(List.of("real"), result.tags());
+    }
+
+    @Test
+    void nbspWrappedTagDisplayNameTrimmed() {
+        var result = SmartTagService.SmartTagResult.parse(
+                "{\"tags\":[\"\\u00a0cat\\u00a0\"],\"confidence\":0.5}", 8);
+        assertEquals(List.of("cat"), result.tags());
+    }
+
     // —— 边缘：业务错误保留原因键 ——
 
     @Test
