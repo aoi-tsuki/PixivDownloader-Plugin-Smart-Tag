@@ -385,6 +385,7 @@ public class SmartTagService {
          * 含 tags 的对象。
          */
         private static JsonNode readJsonObject(String content) {
+            JsonNode nestedFallback = null;
             for (int start = content.indexOf('{'); start >= 0; ) {
                 int next = content.indexOf('{', start + 1);
                 try (var parser = MAPPER.createParser(content.substring(start))) {
@@ -397,10 +398,17 @@ public class SmartTagService {
                             && hasUsableTags(node) && hasValidConfidence(node)) {
                         return node;
                     }
-                    // 候选被拒后跳过其内部的 {：嵌套示例对象
-                    // {"example":{"tags":[...]}} 不顶替后面的真正结果。
                     long end = parser.currentLocation().getCharOffset();
                     if (end > 0) {
+                        // 候选被拒后跳过其内部的 {：嵌套示例对象
+                        // {"example":{"tags":[...]}} 不顶替后面的真正
+                        // 结果；但记下第一个可用嵌套候选作兜底，后面
+                        // 没有顶层真结果时包装对象 {"result":{...}}
+                        // 也能用。
+                        if (nestedFallback == null) {
+                            nestedFallback = firstUsableNested(
+                                    content, start + 1, start + (int) end);
+                        }
                         next = content.indexOf('{', start + (int) end);
                     }
                 } catch (JacksonException ignored) {
@@ -408,7 +416,31 @@ public class SmartTagService {
                 }
                 start = next;
             }
+            if (nestedFallback != null) {
+                return nestedFallback;
+            }
             throw new IllegalArgumentException("smart-tag.bad-ai-json");
+        }
+
+        /** 在 [from, to) 内找第一个可用的嵌套对象候选。 */
+        private static JsonNode firstUsableNested(String content, int from, int to) {
+            for (int start = content.indexOf('{', from);
+                    start >= 0 && start < to;
+                    start = content.indexOf('{', start + 1)) {
+                try {
+                    var node = MAPPER.reader()
+                            .without(tools.jackson.databind.DeserializationFeature
+                                    .FAIL_ON_TRAILING_TOKENS)
+                            .readTree(content.substring(start));
+                    if (node != null && node.isObject()
+                            && hasUsableTags(node) && hasValidConfidence(node)) {
+                        return node;
+                    }
+                } catch (JacksonException ignored) {
+                    // 继续找
+                }
+            }
+            return null;
         }
 
         /** 候选 confidence 须合法或缺省，非法示例不挡真正结果。 */
@@ -421,26 +453,6 @@ public class SmartTagService {
             return !Double.isNaN(value) && value >= 0.0 && value <= 1.0;
         }
 
-        /**
-         * 显示名去两端空白，含 NFKC 后才变空白的字符（如不换行空格），
-         * 不让不可见字符随显示名落库。
-         */
-        private static String trimDisplay(String tag) {
-            int start = 0;
-            int end = tag.length();
-            while (start < end && isNfkcWhitespace(tag.charAt(start))) {
-                start++;
-            }
-            while (end > start && isNfkcWhitespace(tag.charAt(end - 1))) {
-                end--;
-            }
-            return tag.substring(start, end);
-        }
-
-        private static boolean isNfkcWhitespace(char c) {
-            return java.text.Normalizer.normalize(String.valueOf(c),
-                    java.text.Normalizer.Form.NFKC).isBlank();
-        }
 
         /** 候选对象须含可用标签数组，示例对象 {"tags": []} 不算。 */
         private static boolean hasUsableTags(JsonNode node) {
@@ -477,7 +489,7 @@ public class SmartTagService {
                     if (!node.isTextual()) {
                         continue;
                     }
-                    var tag = trimDisplay(node.asString());
+                    var tag = SmartTagStore.trimDisplayName(node.asString());
                     String normalized = SmartTagStore.normalize(tag);
                     // 归一化后为空（如不换行空格）跳过，不占名额、
                     // 不让付费结果落库时整件被静默丢弃。
@@ -495,7 +507,7 @@ public class SmartTagService {
             }
             var summaryNode = root.get("summary");
             var summary = summaryNode != null && summaryNode.isTextual()
-                    ? summaryNode.asString().strip() : "";
+                    ? SmartTagStore.trimDisplayName(summaryNode.asString()) : "";
             var confidenceNode = root.get("confidence");
             double confidence = confidenceNode != null && confidenceNode.isNumber()
                     ? confidenceNode.asDouble() : 0.0;

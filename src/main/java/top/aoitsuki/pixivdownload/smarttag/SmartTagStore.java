@@ -122,8 +122,36 @@ public final class SmartTagStore {
         if (tag == null) {
             return "";
         }
-        return java.text.Normalizer.normalize(tag, java.text.Normalizer.Form.NFKC)
+        return java.text.Normalizer.normalize(trimDisplayName(tag),
+                        java.text.Normalizer.Form.NFKC)
                 .strip().toLowerCase(java.util.Locale.ROOT);
+    }
+
+    /**
+     * 显示名去两端不可见字符：普通空白、NFKC 后才变空白的字符
+     * （如不换行空格）与零宽/格式字符，不让它们随显示名落库、
+     * 也不让零宽包裹的同名标签分裂成两个词条。
+     */
+    public static String trimDisplayName(String tag) {
+        if (tag == null) {
+            return "";
+        }
+        int start = 0;
+        int end = tag.length();
+        while (start < end && isInvisibleEdge(tag.charAt(start))) {
+            start++;
+        }
+        while (end > start && isInvisibleEdge(tag.charAt(end - 1))) {
+            end--;
+        }
+        return tag.substring(start, end);
+    }
+
+    private static boolean isInvisibleEdge(char c) {
+        return c == '\u200b' || c == '\u200c' || c == '\u200d'
+                || c == '\u2060' || c == '\ufeff'
+                || java.text.Normalizer.normalize(String.valueOf(c),
+                        java.text.Normalizer.Form.NFKC).isBlank();
     }
 
     /** 列出全部标签词，按归一化名称排序（分页读完，不静默截断）。 */

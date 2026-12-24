@@ -443,6 +443,38 @@ class SmartTagAuditRound7Test {
         assertEquals(List.of("cat"), result.tags());
     }
 
+    @Test
+    void wrappedResultObjectUsedAsFallback() {
+        var result = SmartTagService.SmartTagResult.parse(
+                "{\"result\":{\"tags\":[\"real\"],\"confidence\":0.9}}", 8);
+        assertEquals(List.of("real"), result.tags());
+        // 示例在前、顶层真结果在后时仍用顶层的，不用兜底。
+        var exampleFirst = SmartTagService.SmartTagResult.parse(
+                "{\"example\":{\"tags\":[\"x\"]}}"
+                        + " {\"tags\":[\"real\"],\"confidence\":0.9}", 8);
+        assertEquals(List.of("real"), exampleFirst.tags());
+    }
+
+    @Test
+    void zeroWidthWrappedTagUnifiesAndSummaryTrimmed() {
+        var result = SmartTagService.SmartTagResult.parse(
+                "{\"tags\":[\"\\u200bcat\\u200b\",\"cat\"],"
+                        + "\"summary\":\"\\u00a0简介\\u00a0\","
+                        + "\"confidence\":0.5}", 8);
+        assertEquals(List.of("cat"), result.tags());
+        assertEquals("简介", result.summary());
+    }
+
+    @Test
+    void renameRejectsNbspOnlyDisplayName() {
+        var db = new SmartTagTestFakes.FakeDatabase();
+        var c = controller(db, new SmartTagTestFakes.FakeAi(),
+                new SmartTagTestFakes.FakeMetadata());
+        var e = assertThrows(SmartTagApiException.class, () -> c.renameTag(10L,
+                new SmartTagController.RenameTagRequest("\u00a0")));
+        assertEquals("smart-tag.bad-display-name", e.code());
+    }
+
     // —— 边缘：业务错误保留原因键 ——
 
     @Test

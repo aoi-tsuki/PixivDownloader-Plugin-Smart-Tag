@@ -387,12 +387,13 @@ public class SmartTagController implements DisposableBean {
             @ApiResponse(responseCode = "404", content = @Content(mediaType = "application/json", schema = @Schema(implementation = ApiErrorResponse.Basic.class)), description = "Tag not found")})
     public SmartTagStore.SmartTag renameTag(@PathVariable("tagId") long tagId,
                                            @RequestBody RenameTagRequest request) {
-        if (request == null || request.displayName() == null
-                || request.displayName().isBlank()) {
+        String displayName = request == null ? ""
+                : SmartTagStore.trimDisplayName(request.displayName());
+        if (displayName.isEmpty()) {
             throw new SmartTagApiException(HttpStatus.BAD_REQUEST, "smart-tag.bad-display-name");
         }
         try {
-            if (store.renameTag(tagId, request.displayName().strip()) == 0) {
+            if (store.renameTag(tagId, displayName) == 0) {
                 throw new SmartTagApiException(HttpStatus.NOT_FOUND, "smart-tag.tag-not-found");
             }
             return store.listTags().stream()
