@@ -148,8 +148,11 @@ public final class SmartTagStore {
     }
 
     private static boolean isInvisibleEdge(char c) {
-        return c == '\u200b' || c == '\u200c' || c == '\u200d'
-                || c == '\u2060' || c == '\ufeff'
+        // 按 Unicode 类别判，不逐个枚举：FORMAT 含零宽与方向控制，
+        // CONTROL 含控制字符；U+034F 是组合标记，单列。
+        int type = Character.getType(c);
+        return type == Character.FORMAT || type == Character.CONTROL
+                || c == '\u034f'
                 || java.text.Normalizer.normalize(String.valueOf(c),
                         java.text.Normalizer.Form.NFKC).isBlank();
     }

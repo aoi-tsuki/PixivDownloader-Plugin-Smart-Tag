@@ -475,6 +475,29 @@ class SmartTagAuditRound7Test {
         assertEquals("smart-tag.bad-display-name", e.code());
     }
 
+    @Test
+    void lastNestedFallbackWins() {
+        var result = SmartTagService.SmartTagResult.parse(
+                "{\"example\":{\"tags\":[\"x\"]}}"
+                        + " {\"result\":{\"tags\":[\"real\"],"
+                        + "\"confidence\":0.9}}", 8);
+        assertEquals(List.of("real"), result.tags());
+    }
+
+    @Test
+    void invisibleCategoryCharsTrimmed() {
+        assertEquals("cat", SmartTagStore.trimDisplayName("\u200ecat\u2066"));
+        assertEquals("cat", SmartTagStore.normalize("\u00adcat\u034f"));
+        assertEquals("", SmartTagStore.trimDisplayName("\u0001\u200e"));
+    }
+
+    @Test
+    void stringConfidenceParsed() {
+        var result = SmartTagService.SmartTagResult.parse(
+                "{\"tags\":[\"cat\"],\"confidence\":\"0.9\"}", 8);
+        assertEquals(0.9, result.confidence());
+    }
+
     // —— 边缘：业务错误保留原因键 ——
 
     @Test

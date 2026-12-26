@@ -405,9 +405,12 @@ public class SmartTagService {
                         // 结果；但记下第一个可用嵌套候选作兜底，后面
                         // 没有顶层真结果时包装对象 {"result":{...}}
                         // 也能用。
-                        if (nestedFallback == null) {
-                            nestedFallback = firstUsableNested(
-                                    content, start + 1, start + (int) end);
+                        // 兜底记最后一个可用嵌套候选：示例包装在前、
+                        // 真结果包装在后时用真结果的。
+                        var nested = firstUsableNested(
+                                content, start + 1, start + (int) end);
+                        if (nested != null) {
+                            nestedFallback = nested;
                         }
                         next = content.indexOf('{', start + (int) end);
                     }
@@ -445,12 +448,31 @@ public class SmartTagService {
 
         /** 候选 confidence 须合法或缺省，非法示例不挡真正结果。 */
         private static boolean hasValidConfidence(JsonNode node) {
+            Double value = confidenceValue(node);
+            return value == null
+                    || (!Double.isNaN(value) && value >= 0.0 && value <= 1.0);
+        }
+
+        /**
+         * confidence 取值：数字直接取，字符串数字解析（不静默变 0），
+         * 缺省返回 null，非数字字符串返回 NaN 视为非法。
+         */
+        private static Double confidenceValue(JsonNode node) {
             var confidence = node.get("confidence");
-            if (confidence == null || !confidence.isNumber()) {
-                return true;
+            if (confidence == null) {
+                return null;
             }
-            double value = confidence.asDouble();
-            return !Double.isNaN(value) && value >= 0.0 && value <= 1.0;
+            if (confidence.isNumber()) {
+                return confidence.asDouble();
+            }
+            if (confidence.isTextual()) {
+                try {
+                    return Double.parseDouble(confidence.asString().strip());
+                } catch (NumberFormatException e) {
+                    return Double.NaN;
+                }
+            }
+            return Double.NaN;
         }
 
 
@@ -508,9 +530,8 @@ public class SmartTagService {
             var summaryNode = root.get("summary");
             var summary = summaryNode != null && summaryNode.isTextual()
                     ? SmartTagStore.trimDisplayName(summaryNode.asString()) : "";
-            var confidenceNode = root.get("confidence");
-            double confidence = confidenceNode != null && confidenceNode.isNumber()
-                    ? confidenceNode.asDouble() : 0.0;
+            Double parsedConfidence = confidenceValue(root);
+            double confidence = parsedConfidence == null ? 0.0 : parsedConfidence;
             if (Double.isNaN(confidence) || confidence < 0.0 || confidence > 1.0) {
                 throw new IllegalArgumentException("smart-tag.bad-confidence");
             }
