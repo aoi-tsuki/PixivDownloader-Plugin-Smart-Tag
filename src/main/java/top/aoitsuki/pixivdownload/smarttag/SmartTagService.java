@@ -402,12 +402,11 @@ public class SmartTagService {
                     if (end > 0) {
                         // 候选被拒后跳过其内部的 {：嵌套示例对象
                         // {"example":{"tags":[...]}} 不顶替后面的真正
-                        // 结果；但记下第一个可用嵌套候选作兜底，后面
-                        // 没有顶层真结果时包装对象 {"result":{...}}
-                        // 也能用。
-                        // 兜底记最后一个可用嵌套候选：示例包装在前、
-                        // 真结果包装在后时用真结果的。
-                        var nested = firstUsableNested(
+                        // 结果；但记下可用嵌套候选作兜底，后面没有
+                        // 顶层真结果时包装对象 {"result":{...}} 也能用。
+                        // 兜底记最后一个可用嵌套候选：示例在前、真
+                        // 结果在后时用真结果的，同一包装内也一样。
+                        var nested = lastUsableNested(
                                 content, start + 1, start + (int) end);
                         if (nested != null) {
                             nestedFallback = nested;
@@ -425,25 +424,36 @@ public class SmartTagService {
             throw new IllegalArgumentException("smart-tag.bad-ai-json");
         }
 
-        /** 在 [from, to) 内找第一个可用的嵌套对象候选。 */
-        private static JsonNode firstUsableNested(String content, int from, int to) {
+        /**
+         * 在 [from, to) 内找最后一个可用的嵌套对象候选。
+         * 同一包装内示例在前、真结果在后
+         * （{"example":{...},"result":{...}}）时用真结果的；
+         * 命中可用候选后跳过其内部，候选里再嵌的对象不顶替它。
+         */
+        private static JsonNode lastUsableNested(String content, int from, int to) {
+            JsonNode fallback = null;
             for (int start = content.indexOf('{', from);
-                    start >= 0 && start < to;
-                    start = content.indexOf('{', start + 1)) {
-                try {
+                    start >= 0 && start < to; ) {
+                int next = content.indexOf('{', start + 1);
+                try (var parser = MAPPER.createParser(content.substring(start))) {
                     var node = MAPPER.reader()
                             .without(tools.jackson.databind.DeserializationFeature
                                     .FAIL_ON_TRAILING_TOKENS)
-                            .readTree(content.substring(start));
+                            .readTree(parser);
                     if (node != null && node.isObject()
                             && hasUsableTags(node) && hasValidConfidence(node)) {
-                        return node;
+                        fallback = node;
+                        long end = parser.currentLocation().getCharOffset();
+                        if (end > 0) {
+                            next = content.indexOf('{', start + (int) end);
+                        }
                     }
                 } catch (JacksonException ignored) {
                     // 继续找
                 }
+                start = next;
             }
-            return null;
+            return fallback;
         }
 
         /** 候选 confidence 须合法或缺省，非法示例不挡真正结果。 */
@@ -454,12 +464,13 @@ public class SmartTagService {
         }
 
         /**
-         * confidence 取值：数字直接取，字符串数字解析（不静默变 0），
-         * 缺省返回 null，非数字字符串返回 NaN 视为非法。
+         * confidence 取值：数字直接取，字符串数字解析（不静默变 0，
+         * 先去两端不可见字符并 NFKC，全角数字也能解析），缺省或
+         * null 返回 null，非数字字符串返回 NaN 视为非法。
          */
         private static Double confidenceValue(JsonNode node) {
             var confidence = node.get("confidence");
-            if (confidence == null) {
+            if (confidence == null || confidence.isNull()) {
                 return null;
             }
             if (confidence.isNumber()) {
@@ -467,7 +478,9 @@ public class SmartTagService {
             }
             if (confidence.isTextual()) {
                 try {
-                    return Double.parseDouble(confidence.asString().strip());
+                    return Double.parseDouble(java.text.Normalizer.normalize(
+                                SmartTagStore.trimDisplayName(confidence.asString()),
+                                java.text.Normalizer.Form.NFKC).strip());
                 } catch (NumberFormatException e) {
                     return Double.NaN;
                 }

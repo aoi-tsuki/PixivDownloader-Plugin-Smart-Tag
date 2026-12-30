@@ -498,6 +498,47 @@ class SmartTagAuditRound7Test {
         assertEquals(0.9, result.confidence());
     }
 
+    @Test
+    void lastNestedFallbackWinsWithinOneWrapper() {
+        var result = SmartTagService.SmartTagResult.parse(
+                "{\"example\":{\"tags\":[\"x\"]},"
+                        + "\"result\":{\"tags\":[\"real\"],"
+                        + "\"confidence\":0.9}}", 8);
+        assertEquals(List.of("real"), result.tags());
+        assertEquals(0.9, result.confidence());
+    }
+
+    @Test
+    void supplementaryInvisibleAndVariationSelectorsTrimmed() {
+        // U+E0001 / U+E0061 是补充平面 FORMAT，U+FE0F / U+E0100
+        // 是变体选择符，都不该让同名标签分裂或纯不可见名落库。
+        assertEquals("cat", SmartTagStore.trimDisplayName(
+                "\uDB40\uDC01cat\uDB40\uDC61"));
+        assertEquals("cat", SmartTagStore.normalize(
+                "\uFE0Fcat\uDB40\uDD00"));
+        assertEquals("", SmartTagStore.trimDisplayName(
+                "\uFE0F\uDB40\uDD00"));
+        var result = SmartTagService.SmartTagResult.parse(
+                "{\"tags\":[\"\\uDB40\\uDC01cat\",\"cat\"],"
+                        + "\"confidence\":0.5}", 8);
+        assertEquals(List.of("cat"), result.tags());
+    }
+
+    @Test
+    void nullAndWrappedStringConfidenceAccepted() {
+        var nullConfidence = SmartTagService.SmartTagResult.parse(
+                "{\"tags\":[\"cat\"],\"confidence\":null}", 8);
+        assertEquals(List.of("cat"), nullConfidence.tags());
+        assertEquals(0.0, nullConfidence.confidence());
+        var wrapped = SmartTagService.SmartTagResult.parse(
+                "{\"tags\":[\"cat\"],"
+                        + "\"confidence\":\"\\u00a00.9\\u00a0\"}", 8);
+        assertEquals(0.9, wrapped.confidence());
+        var fullWidth = SmartTagService.SmartTagResult.parse(
+                "{\"tags\":[\"cat\"],\"confidence\":\"０．９\"}", 8);
+        assertEquals(0.9, fullWidth.confidence());
+    }
+
     // —— 边缘：业务错误保留原因键 ——
 
     @Test

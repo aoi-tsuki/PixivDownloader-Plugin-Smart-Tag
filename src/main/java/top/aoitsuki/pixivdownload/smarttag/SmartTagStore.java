@@ -138,22 +138,35 @@ public final class SmartTagStore {
         }
         int start = 0;
         int end = tag.length();
-        while (start < end && isInvisibleEdge(tag.charAt(start))) {
-            start++;
+        // 按 code point 走：补充平面字符是代理对，按 char 判类别
+        // 只会得到 SURROGATE，trim 不掉。
+        while (start < end) {
+            int cp = tag.codePointAt(start);
+            if (!isInvisibleEdge(cp)) {
+                break;
+            }
+            start += Character.charCount(cp);
         }
-        while (end > start && isInvisibleEdge(tag.charAt(end - 1))) {
-            end--;
+        while (end > start) {
+            int cp = tag.codePointBefore(end);
+            if (!isInvisibleEdge(cp)) {
+                break;
+            }
+            end -= Character.charCount(cp);
         }
         return tag.substring(start, end);
     }
 
-    private static boolean isInvisibleEdge(char c) {
-        // 按 Unicode 类别判，不逐个枚举：FORMAT 含零宽与方向控制，
-        // CONTROL 含控制字符；U+034F 是组合标记，单列。
-        int type = Character.getType(c);
+    private static boolean isInvisibleEdge(int cp) {
+        // 按 Unicode 类别判，不逐个枚举：FORMAT 含零宽与方向控制
+        // （含补充平面的标签字符），CONTROL 含控制字符；U+034F
+        // 是组合标记、变体选择符是组合标记（Mn），单列范围。
+        int type = Character.getType(cp);
         return type == Character.FORMAT || type == Character.CONTROL
-                || c == '\u034f'
-                || java.text.Normalizer.normalize(String.valueOf(c),
+                || cp == 0x034f
+                || (cp >= 0xfe00 && cp <= 0xfe0f)
+                || (cp >= 0xe0100 && cp <= 0xe01ef)
+                || java.text.Normalizer.normalize(Character.toString(cp),
                         java.text.Normalizer.Form.NFKC).isBlank();
     }
 
