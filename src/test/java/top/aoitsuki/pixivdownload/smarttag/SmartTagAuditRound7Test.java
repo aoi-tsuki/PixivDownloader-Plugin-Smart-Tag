@@ -539,6 +539,45 @@ class SmartTagAuditRound7Test {
         assertEquals(0.9, fullWidth.confidence());
     }
 
+    @Test
+    void fillerCharsDoNotFormTags() {
+        // Hangul filler 等 default-ignorable 字符纯由它们组成的
+        // 标签/显示名应视为空。
+        assertEquals("", SmartTagStore.trimDisplayName("\u3164\u115f\u1160"));
+        assertEquals("", SmartTagStore.normalize("\u17b4\uffa0"));
+        assertEquals("cat", SmartTagStore.normalize("\u3164cat\u3164"));
+        var e = assertThrows(IllegalArgumentException.class, () ->
+                SmartTagService.SmartTagResult.parse(
+                        "{\"tags\":[\"\\u3164\"],\"confidence\":0.5}", 8));
+        assertEquals("smart-tag.bad-ai-json", e.getMessage());
+    }
+
+    @Test
+    void internalZeroWidthUnifiesTags() {
+        assertEquals("cat", SmartTagStore.normalize("ca\u200bt"));
+        var result = SmartTagService.SmartTagResult.parse(
+                "{\"tags\":[\"ca\\u200bt\",\"cat\"],"
+                        + "\"confidence\":0.5}", 8);
+        assertEquals(1, result.tags().size());
+    }
+
+    @Test
+    void stringConfidenceDecimalOnly() {
+        var internal = SmartTagService.SmartTagResult.parse(
+                "{\"tags\":[\"cat\"],\"confidence\":\"0.\\u200b9\"}", 8);
+        assertEquals(0.9, internal.confidence());
+        var scientific = SmartTagService.SmartTagResult.parse(
+                "{\"tags\":[\"cat\"],\"confidence\":\"9e-1\"}", 8);
+        assertEquals(0.9, scientific.confidence());
+        for (String bad : new String[] {"0.9d", "0x1.8p-1", "NaN", "90%"}) {
+            var e = assertThrows(IllegalArgumentException.class, () ->
+                    SmartTagService.SmartTagResult.parse(
+                            "{\"tags\":[\"cat\"],\"confidence\":\""
+                                    + bad + "\"}", 8));
+            assertEquals("smart-tag.bad-ai-json", e.getMessage(), bad);
+        }
+    }
+
     // —— 边缘：业务错误保留原因键 ——
 
     @Test

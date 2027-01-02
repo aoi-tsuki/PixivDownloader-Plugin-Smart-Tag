@@ -122,9 +122,31 @@ public final class SmartTagStore {
         if (tag == null) {
             return "";
         }
-        return java.text.Normalizer.normalize(trimDisplayName(tag),
-                        java.text.Normalizer.Form.NFKC)
-                .strip().toLowerCase(java.util.Locale.ROOT);
+        // 内部的格式/控制/filler 字符也去掉（ca\u200bt 与 cat
+        // 归同一词条），显示名本身不改。
+        String nfkc = java.text.Normalizer.normalize(trimDisplayName(tag),
+                java.text.Normalizer.Form.NFKC);
+        var out = new StringBuilder(nfkc.length());
+        nfkc.codePoints().forEach(cp -> {
+            if (!isInvisibleInner(cp)) {
+                out.appendCodePoint(cp);
+            }
+        });
+        return out.toString().strip().toLowerCase(java.util.Locale.ROOT);
+    }
+
+    /** 去掉字符串中全部不可见字符（两端与内部），供数值解析等用。 */
+    public static String removeInvisibleChars(String text) {
+        if (text == null) {
+            return "";
+        }
+        var out = new StringBuilder(text.length());
+        text.codePoints().forEach(cp -> {
+            if (!isInvisibleEdge(cp)) {
+                out.appendCodePoint(cp);
+            }
+        });
+        return out.toString();
     }
 
     /**
@@ -160,14 +182,26 @@ public final class SmartTagStore {
     private static boolean isInvisibleEdge(int cp) {
         // 按 Unicode 类别判，不逐个枚举：FORMAT 含零宽与方向控制
         // （含补充平面的标签字符），CONTROL 含控制字符；U+034F
-        // 是组合标记、变体选择符是组合标记（Mn），单列范围。
+        // 是组合标记、变体选择符是组合标记（Mn），单列范围；
+        // Hangul filler 等 default-ignorable 码点类别是 Lo/Mn，
+        // 单列；NFKC 后变空白的（如不换行空格）也算。
+        return isInvisibleInner(cp)
+                || java.text.Normalizer.normalize(Character.toString(cp),
+                        java.text.Normalizer.Form.NFKC).isBlank();
+    }
+
+    /** 内部也应去掉的不可见字符（不含普通空白类）。 */
+    private static boolean isInvisibleInner(int cp) {
         int type = Character.getType(cp);
         return type == Character.FORMAT || type == Character.CONTROL
                 || cp == 0x034f
+                || cp == 0x115f || cp == 0x1160
+                || cp == 0x17b4 || cp == 0x17b5
+                || cp == 0x2800
+                || cp == 0x3164
+                || cp == 0xffa0
                 || (cp >= 0xfe00 && cp <= 0xfe0f)
-                || (cp >= 0xe0100 && cp <= 0xe01ef)
-                || java.text.Normalizer.normalize(Character.toString(cp),
-                        java.text.Normalizer.Form.NFKC).isBlank();
+                || (cp >= 0xe0100 && cp <= 0xe01ef);
     }
 
     /** 列出全部标签词，按归一化名称排序（分页读完，不静默截断）。 */

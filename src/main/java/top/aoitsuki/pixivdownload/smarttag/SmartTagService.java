@@ -465,7 +465,8 @@ public class SmartTagService {
 
         /**
          * confidence 取值：数字直接取，字符串数字解析（不静默变 0，
-         * 先去两端不可见字符并 NFKC，全角数字也能解析），缺省或
+         * 先去全部不可见字符并 NFKC，全角数字、内部零宽都能解析，
+         * 再按十进制格式校验，0.9d / 十六进制浮点不算），缺省或
          * null 返回 null，非数字字符串返回 NaN 视为非法。
          */
         private static Double confidenceValue(JsonNode node) {
@@ -477,13 +478,14 @@ public class SmartTagService {
                 return confidence.asDouble();
             }
             if (confidence.isTextual()) {
-                try {
-                    return Double.parseDouble(java.text.Normalizer.normalize(
-                                SmartTagStore.trimDisplayName(confidence.asString()),
-                                java.text.Normalizer.Form.NFKC).strip());
-                } catch (NumberFormatException e) {
+                String cleaned = java.text.Normalizer.normalize(
+                        SmartTagStore.removeInvisibleChars(confidence.asString()),
+                        java.text.Normalizer.Form.NFKC);
+                if (!cleaned.matches(
+                        "[+-]?(\\d+(\\.\\d*)?|\\.\\d+)([eE][+-]?\\d+)?")) {
                     return Double.NaN;
                 }
+                return Double.parseDouble(cleaned);
             }
             return Double.NaN;
         }
